@@ -65,6 +65,38 @@ struct Dev {
     from_mesh: Receiver<Vec<u8>>,
     mtu: usize,
     rx: VecDeque<Vec<u8>>,
+    /// Served ports and who may reach them. A TCP packet to one of them from
+    /// anyone else never reaches smoltcp, so a stranger's SYN gets no SYN-ACK.
+    served: Vec<(u16, Vec<Ipv6Addr>)>,
+    refused: u64,
+}
+
+/// What `gate` decided about one packet from the mesh.
+#[derive(Debug, PartialEq)]
+pub enum Verdict {
+    Pass,
+    /// TCP to a served port from an address not on its list. `syn` is a new
+    /// connection attempt (counted and logged once per attempt).
+    Refuse { from: Ipv6Addr, port: u16, syn: bool },
+}
+
+/// The allow-list check at the packet level: IPv6 + TCP (no extension
+/// headers; the node never forwards any) to a served port.
+pub fn gate(pkt: &[u8], served: &[(u16, Vec<Ipv6Addr>)]) -> Verdict {
+    if pkt.len() < 40 + 20 || pkt[0] >> 4 != 6 || pkt[6] != 6 {
+        return Verdict::Pass;
+    }
+    let from = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt[8..24]).unwrap());
+    let t = &pkt[40..];
+    let port = u16::from_be_bytes([t[2], t[3]]);
+    let Some((_, allow)) = served.iter().find(|(p, _)| *p == port) else {
+        return Verdict::Pass;
+    };
+    if allow.contains(&from) {
+        return Verdict::Pass;
+    }
+    let flags = t[13];
+    Verdict::Refuse { from, port, syn: flags & 0x02 != 0 && flags & 0x10 == 0 }
 }
 struct Rx(Vec<u8>);
 struct Tx<'a>(&'a ToMesh);
@@ -88,8 +120,18 @@ impl Device for Dev {
         while let Ok(p) = self.from_mesh.try_recv() {
             self.rx.push_back(p);
         }
-        let p = self.rx.pop_front()?;
-        Some((Rx(p), Tx(&self.to_mesh)))
+        loop {
+            let p = self.rx.pop_front()?;
+            match gate(&p, &self.served) {
+                Verdict::Pass => return Some((Rx(p), Tx(&self.to_mesh))),
+                Verdict::Refuse { from, port, syn } => {
+                    if syn {
+                        self.refused += 1;
+                        eprintln!("fipsvnc: refused mesh {from} on :{port} at SYN (not allowed)");
+                    }
+                }
+            }
+        }
     }
     fn transmit(&mut self, _: Instant) -> Option<Tx<'_>> {
         Some(Tx(&self.to_mesh))
@@ -133,7 +175,7 @@ fn ready(s: &TcpStream) -> std::io::Result<()> {
 }
 
 pub fn run(own: Ipv6Addr, mtu: usize, to_mesh: ToMesh, from_mesh: Receiver<Vec<u8>>, ctl: Arc<Control>) {
-    let mut dev = Dev { to_mesh, from_mesh, mtu, rx: VecDeque::new() };
+    let mut dev = Dev { to_mesh, from_mesh, mtu, rx: VecDeque::new(), served: Vec::new(), refused: 0 };
     let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut dev, Instant::now());
     iface.update_ip_addrs(|a| {
         // /8: all of fd::/8 is on-link; Medium::Ip has no neighbour step.
@@ -155,7 +197,11 @@ pub fn run(own: Ipv6Addr, mtu: usize, to_mesh: ToMesh, from_mesh: Receiver<Vec<u
         for cmd in ctl.cmds.lock().unwrap().drain(..) {
             match cmd {
                 Cmd::Forward { listener, peer, port } => forwards.push((listener, peer, port)),
-                Cmd::Serve { port, to, allow } => servers.push(Server { port, to, allow, armed: Vec::new() }),
+                Cmd::Serve { port, to, allow } => {
+                    dev.served.retain(|(p, _)| *p != port);
+                    dev.served.push((port, allow.clone()));
+                    servers.push(Server { port, to, allow, armed: Vec::new() });
+                }
             }
         }
         for sv in &mut servers {
@@ -169,6 +215,10 @@ pub fn run(own: Ipv6Addr, mtu: usize, to_mesh: ToMesh, from_mesh: Receiver<Vec<u
         }
 
         iface.poll(Instant::now(), &mut dev, &mut sockets);
+        if dev.refused > 0 {
+            c.refused.fetch_add(std::mem::take(&mut dev.refused), Ordering::Relaxed);
+            ctl.note("refused a stranger at SYN");
+        }
         for h in dying.drain(..) {
             sockets.remove(h);
         }
@@ -190,7 +240,7 @@ pub fn run(own: Ipv6Addr, mtu: usize, to_mesh: ToMesh, from_mesh: Receiver<Vec<u
                 let allowed = matches!(from, Some(IpAddress::Ipv6(a)) if sv.allow.contains(&a));
                 if !allowed {
                     c.refused.fetch_add(1, Ordering::Relaxed);
-                    ctl.note(format!("refused mesh {from:?} on :{} (not allowed)", sv.port));
+                    ctl.note(format!("refused mesh {from:?} on :{} after accept (not allowed)", sv.port));
                     s.abort();
                     dying.push(h);
                     continue;
@@ -309,5 +359,36 @@ pub fn run(own: Ipv6Addr, mtu: usize, to_mesh: ToMesh, from_mesh: Receiver<Vec<u
                 dev.rx.push_back(p);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tcp(from: Ipv6Addr, dport: u16, flags: u8) -> Vec<u8> {
+        let mut p = vec![0u8; 60];
+        p[0] = 0x60;
+        p[6] = 6;
+        p[8..24].copy_from_slice(&from.octets());
+        p[40 + 2..40 + 4].copy_from_slice(&dport.to_be_bytes());
+        p[40 + 13] = flags;
+        p
+    }
+
+    #[test]
+    fn stranger_syn_is_refused_friend_passes() {
+        let friend: Ipv6Addr = "fd00::1".parse().unwrap();
+        let stranger: Ipv6Addr = "fd00::2".parse().unwrap();
+        let served = vec![(5900, vec![friend])];
+        assert_eq!(gate(&tcp(friend, 5900, 0x02), &served), Verdict::Pass);
+        assert_eq!(gate(&tcp(stranger, 5900, 0x02), &served), Verdict::Refuse { from: stranger, port: 5900, syn: true });
+        assert_eq!(gate(&tcp(stranger, 5900, 0x10), &served), Verdict::Refuse { from: stranger, port: 5900, syn: false });
+        // Other ports (our own outbound flows' replies) are not this gate's.
+        assert_eq!(gate(&tcp(stranger, 49153, 0x12), &served), Verdict::Pass);
+        assert_eq!(gate(&tcp(stranger, 5900, 0x02), &[]), Verdict::Pass);
+        let mut udp = tcp(stranger, 5900, 0x02);
+        udp[6] = 17;
+        assert_eq!(gate(&udp, &served), Verdict::Pass);
     }
 }

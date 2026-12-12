@@ -22,6 +22,9 @@ char *fipsvnc_status_json(void);
 void fipsvnc_stop(void);
 char *fipsvnc_generate_nsec(void);
 char *fipsvnc_npub(const char *nsec);
+// The npub's mesh address ("fd…"), a pure function of the key: the address
+// to dial through the FIPS Node tunnel. NULL on a bad npub. Needs no mesh.
+char *fipsvnc_address(const char *npub);
 void fipsvnc_free_string(char *s);
 #ifdef __cplusplus
 }

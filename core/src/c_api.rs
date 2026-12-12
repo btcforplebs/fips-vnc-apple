@@ -96,3 +96,9 @@ pub extern "C" fn fipsvnc_free_string(p: *mut c_char) {
         drop(unsafe { CString::from_raw(p) });
     }
 }
+
+/// The npub's mesh address (fd…), for the FIPS Node route. NULL on a bad npub.
+#[unsafe(no_mangle)]
+pub extern "C" fn fipsvnc_address(npub: *const c_char) -> *mut c_char {
+    s(npub).and_then(|n| crate::address_of_npub(&n).ok()).map(|a| out(a.to_string())).unwrap_or(std::ptr::null_mut())
+}
