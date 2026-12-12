@@ -3,3 +3,6 @@ target/
 *.key
 *.nsec
 Package.resolved
+build/
+apple/FipsVNC.xcodeproj/
+apple/DerivedData/

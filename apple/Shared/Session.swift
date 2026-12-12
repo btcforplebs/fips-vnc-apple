@@ -1,0 +1,168 @@
+import Foundation
+import RoyalVNCKit
+
+/// Where framebuffer changes go: the platform's screen view.
+@MainActor
+protocol FrameSink: AnyObject {
+    func framebufferDidResize(_ fb: VNCFramebuffer)
+    func framebufferDidUpdate(_ fb: VNCFramebuffer, x: UInt16, y: UInt16, width: UInt16, height: UInt16)
+    func cursorDidUpdate(_ cursor: VNCCursor)
+}
+
+/// One screen-sharing session: a route to the Mac's port 5900 (this app's
+/// own node, or FIPS Node's tunnel) and a RoyalVNCKit connection over it.
+@MainActor
+final class Session: NSObject, ObservableObject {
+    enum Phase: Equatable {
+        case idle, starting, dialing(String), asking(String), connected(String), failed(String), closed
+    }
+    enum Route: String { case ownNode, fipsNode }
+
+    @Published private(set) var phase: Phase = .idle
+    @Published private(set) var framebuffer: VNCFramebuffer?
+    @Published private(set) var macName = ""
+    weak var sink: FrameSink?
+    var onPhase: ((Phase) -> Void)?
+
+    private var username = ""
+    private var password = ""
+    private(set) var connection: VNCConnection?
+
+    var isBusy: Bool {
+        switch phase {
+        case .starting, .dialing, .asking: true
+        default: false
+        }
+    }
+
+    private func set(_ p: Phase) {
+        phase = p
+        onPhase?(p)
+    }
+
+    func connect(name: String, npub: String, user: String, password: String, route: Route) {
+        guard !isBusy, connection == nil else { return }
+        macName = name
+        username = user
+        self.password = password
+        set(.starting)
+        Task.detached { [weak self] in
+            do {
+                let host: String
+                let port: UInt16
+                switch route {
+                case .ownNode:
+                    try Mesh.start()
+                    try Mesh.waitForPeer()
+                    await self?.set(.dialing("over this device's FIPS node"))
+                    host = "127.0.0.1"
+                    port = try Mesh.forward(npub: npub)
+                case .fipsNode:
+                    guard FipsNodeRoute.isRunning() else {
+                        throw Mesh.Failure(message: "FIPS Node isn't on. Turn it on, or switch off \"Use FIPS Node\".")
+                    }
+                    await self?.set(.dialing("through FIPS Node"))
+                    host = try FipsNodeRoute.prepare(npub: npub)
+                    port = 5900
+                }
+                await self?.open(host: host, port: port)
+            } catch {
+                await self?.set(.failed(error.localizedDescription))
+            }
+        }
+    }
+
+    private func open(host: String, port: UInt16) {
+        let settings = VNCConnection.Settings(isDebugLoggingEnabled: false,
+                                              hostname: host,
+                                              port: port,
+                                              isShared: true,
+                                              isScalingEnabled: true,
+                                              useDisplayLink: false,
+                                              inputMode: .forwardKeyboardShortcutsIfNotInUseLocally,
+                                              isClipboardRedirectionEnabled: false,
+                                              colorDepth: .depth24Bit,
+                                              frameEncodings: .default)
+        let c = VNCConnection(settings: settings)
+        c.delegate = self
+        connection = c
+        c.connect()
+    }
+
+    func disconnect() {
+        connection?.disconnect()
+    }
+}
+
+extension Session: VNCConnectionDelegate {
+    nonisolated func connection(_ connection: VNCConnection, stateDidChange connectionState: VNCConnection.ConnectionState) {
+        let status = connectionState.status
+        let why = connectionState.error.map { $0.localizedDescription }
+        Task { @MainActor in
+            guard status == .disconnected else { return }
+            self.framebuffer = nil
+            self.connection = nil
+            self.set(why.map { .failed($0) } ?? .closed)
+        }
+    }
+
+    nonisolated func connection(_ connection: VNCConnection, credentialFor authenticationType: VNCAuthenticationType,
+                                completion: @escaping ((any VNCCredential)?) -> Void) {
+        let kind: String
+        switch authenticationType {
+        case .appleRemoteDesktop: kind = "Mac login"
+        case .vnc: kind = "VNC password"
+        case .ultraVNCMSLogonII: kind = "UltraVNC login"
+        @unknown default: kind = "login"
+        }
+        Task { @MainActor in
+            self.set(.asking(kind))
+            if self.password.isEmpty {
+                completion(nil)
+            } else if authenticationType.requiresUsername {
+                completion(VNCUsernamePasswordCredential(username: self.username, password: self.password))
+            } else {
+                completion(VNCPasswordCredential(password: self.password))
+            }
+            self.password = ""
+        }
+    }
+
+    nonisolated func connection(_ connection: VNCConnection, didCreateFramebuffer framebuffer: VNCFramebuffer) {
+        Task { @MainActor in
+            self.framebuffer = framebuffer
+            self.set(.connected("\(Int(framebuffer.size.width))×\(Int(framebuffer.size.height))"))
+        }
+    }
+
+    nonisolated func connection(_ connection: VNCConnection, didResizeFramebuffer framebuffer: VNCFramebuffer) {
+        Task { @MainActor in
+            self.framebuffer = framebuffer
+            self.sink?.framebufferDidResize(framebuffer)
+        }
+    }
+
+    nonisolated func connection(_ connection: VNCConnection, didUpdateFramebuffer framebuffer: VNCFramebuffer,
+                                x: UInt16, y: UInt16, width: UInt16, height: UInt16) {
+        Task { @MainActor in self.sink?.framebufferDidUpdate(framebuffer, x: x, y: y, width: width, height: height) }
+    }
+
+    nonisolated func connection(_ connection: VNCConnection, didUpdateCursor cursor: VNCCursor) {
+        Task { @MainActor in self.sink?.cursorDidUpdate(cursor) }
+    }
+}
+
+extension Session.Phase {
+    /// One line for the user.
+    var line: String {
+        switch self {
+        case .idle: ""
+        case .starting: "Starting this device's FIPS node…"
+        case .dialing(let how): "Dialing the Mac \(how)…"
+        case .asking(let k): "The Mac asked for its \(k)."
+        case .connected(let s): "Connected, \(s)"
+        case .failed(let m): m
+        case .closed: "Disconnected."
+        }
+    }
+}

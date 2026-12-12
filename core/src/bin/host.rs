@@ -22,8 +22,10 @@ fn main() -> anyhow::Result<()> {
     println!("host npub {} address {}", mesh.npub(), mesh.address());
     mesh.wait_for_peer(Duration::from_secs(30))?;
     println!("peered");
-    mesh.serve(5900, "127.0.0.1:5900".parse()?, &allow)?;
-    println!("serving mesh :5900 -> 127.0.0.1:5900 for {} npub(s)", allow.len());
+    // FIPSVNC_TO points the rig at another local server (a test screen).
+    let to = std::env::var("FIPSVNC_TO").unwrap_or_else(|_| "127.0.0.1:5900".into());
+    mesh.serve(5900, to.parse()?, &allow)?;
+    println!("serving mesh :5900 -> {to} for {} npub(s)", allow.len());
     loop {
         std::thread::sleep(Duration::from_secs(10));
         println!("{}", mesh.status_json());

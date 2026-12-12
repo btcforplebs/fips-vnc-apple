@@ -13,30 +13,40 @@ Plan and decisions: `~/.buzz/RESEARCH/FIPS_VNC_PLAN_2026_12_12.md`.
 - `core/`: Rust crate `fipsvnc` (lib + C ABI `include/fipsvnc.h`).
   Depends by path on fipsnode in `../../fips-apple-tal-vncdep` (a detached
   fips-apple worktree at d724cc6, engine PIN 39093adc; run
-  `rust/engine/fetch.sh` there first).
-  - `fips-vnc-host <key-file> <allowed-npub>...`: test rig. Serves this Mac's
-    127.0.0.1:5900 on the mesh at :5900, to the allowed npubs only.
-  - `fips-vnc-probe <key-file> <host-npub>`: dials the host over the mesh and
-    prints the RFB version and security types.
-- `mac/`: SwiftPM app `FipsVNC` (SwiftUI). `FipsVNC --probe <npub>` is the
-  headless check (`FIPSVNC_KEY=<file>` picks the key, `FIPSVNC_USER`/
-  `FIPSVNC_PASS` log in).
+  `rust/engine/fetch.sh` there first). `build_apple.sh` makes
+  `core/build/FipsVNCCore.xcframework` (macOS, iOS, iOS sim arm64).
+  - `fips-vnc-host <key-file> <allowed-npub>...`: test rig. Serves
+    127.0.0.1:5900 (or `FIPSVNC_TO`) on the mesh at :5900, to the allowed
+    npubs only. Strangers' SYNs are dropped before the TCP stack.
+  - `fips-vnc-probe <key-file> <host-npub>`: dials the host and prints the
+    RFB version and security types.
+- `apple/`: xcodegen project, one shared SwiftUI app for iPhone, iPad and Mac
+  (`Shared/`, `iOS/`, `Mac/`) on RoyalVNCKit 090b96e. Saved Macs, Keychain
+  node key and passwords, "Use FIPS Node" switch (fd00 route through FIPS
+  Node's tunnel), iOS screen with pinch/two-finger pan, tap = click,
+  two-finger tap = right click, drag, keyboard + key bar (esc, tab, ⌃⌥⌘,
+  arrows). Mac: `FIPS VNC --probe <npub>` is the headless check
+  (`FIPSVNC_KEY` file key, `FIPSVNC_USER`/`FIPSVNC_PASS`,
+  `FIPSVNC_ROUTE=fipsNode`).
+- `tools/test_screen.py`: a no-login RFB stand-in for tests (drawn desktop,
+  logs clicks). Never a real Mac.
+
+Test launch args (sims): `-fipsvnc.seed "Name|npub"`, `-fipsvnc.autoconnect YES`.
 
 ## Build
 
-    (cd core && cargo build --release)
-    (cd mac && swift build -c release)
+    core/build_apple.sh
+    cd apple && xcodegen && xcodebuild -scheme FipsVNC-Mac build
+    xcodebuild -scheme FipsVNC-iOS -sdk iphonesimulator build
 
-## Proven 2026-12-12 (this Mac, two separate nodes via the btcforplebs droplet)
+## Proven 2026-12-12
 
-    probe -> host: server version "RFB 003.889" after 805 ms, security types [30, 33, 36, 35]
-    stranger npub: refused by the host's allow-list
-    FipsVNC --probe: starting -> dialing -> asking("Mac login (Apple Remote Desktop)")
+    probe -> host -> this Mac's Screen Sharing: "RFB 003.889", types [30, 33, 36, 35]
+    stranger npub: SYNs dropped at the gate (never connects)
+    Mac app (own node) -> rig -> test screen: connected 1280x800
+    iPhone 17 Pro + iPad Pro 13 sims (own node) -> rig -> test screen: picture drawn
+    Keychain node key: same npub across relaunches (iPhone sim)
 
-Logging in needs the Mac's user password, so the first picture is Logen's.
-
-## Known gaps
-
-- The host rig accepts the TCP handshake before checking the allow-list,
-  then resets (refuse at SYN next).
-- Key in a file (Keychain next), no saved Macs, no iOS view yet.
+Not proven: tap/drag/keys reaching the far side (no tap tooling here),
+"Use FIPS Node" live (through this Mac's FIPS DNS app: "Network is
+unreachable"), a real Mac login (needs Logen's password).
