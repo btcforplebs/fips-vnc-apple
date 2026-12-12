@@ -1,0 +1,33 @@
+[package]
+name = "fipsvnc"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# FIPS VNC's mesh half: one in-process FIPS node (fipsnode from fips-apple,
+# pinned by path to a detached worktree at d724cc6) plus a small smoltcp
+# stack that turns "TCP to <npub>:5900" into a loopback port a VNC library
+# can connect to, and the host rig's reverse ("mesh :5900 -> 127.0.0.1:5900").
+[lib]
+name = "fipsvnc"
+crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "fips-vnc-host"
+path = "src/bin/host.rs"
+
+[[bin]]
+name = "fips-vnc-probe"
+path = "src/bin/probe.rs"
+
+[dependencies]
+fipsnode = { path = "../../fips-apple-tal-vncdep/rust" }
+fips = { package = "fips-mesh", path = "../../fips-apple-tal-vncdep/rust/engine/src/crates/fips" }
+smoltcp = { version = "0.13.1", default-features = false, features = ["std", "medium-ip", "proto-ipv6", "socket-tcp"] }
+anyhow = "1"
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+strip = true
