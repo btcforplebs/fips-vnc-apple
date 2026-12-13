@@ -50,6 +50,9 @@ struct MacsView: View {
                 }
 
                 Panel("This device") {
+                    if npub.isEmpty {
+                        Quiet("Can't read this device's FIPS key from the Keychain. Unlock the device, then reopen the app.")
+                    }
                     Text(shortNpub(npub)).font(.callout.monospaced()).foregroundStyle(Theme.textPrimary)
                         .textSelection(.enabled)
                     HStack(spacing: 10) {

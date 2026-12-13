@@ -63,6 +63,15 @@ pub extern "C" fn fipsvnc_forward(npub: *const c_char, port: u16, error_out: *mu
     }
 }
 
+/// Close the forward on loopback port `local` and its connection. No-op if
+/// it's gone (forwards close themselves after one connection or 10 s).
+#[unsafe(no_mangle)]
+pub extern "C" fn fipsvnc_unforward(local: u16) {
+    if let Some(m) = MESH.lock().unwrap().as_ref() {
+        m.unforward(local);
+    }
+}
+
 /// Status JSON ({"running":false} when stopped).
 #[unsafe(no_mangle)]
 pub extern "C" fn fipsvnc_status_json() -> *mut c_char {

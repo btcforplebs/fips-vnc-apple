@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<!-- The in-process FIPS node dials peers; RoyalVNCKit dials the loopback forward. -->
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<!-- The forward's one-shot 127.0.0.1 listener, and the node's UDP sockets. -->
+	<key>com.apple.security.network.server</key>
+	<true/>
+	<!-- FIPS links to nearby devices over Bluetooth. -->
+	<key>com.apple.security.device.bluetooth</key>
+	<true/>
+</dict>
+</plist>

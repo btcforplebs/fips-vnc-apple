@@ -5,14 +5,18 @@ import RoyalVNCKit
 @main
 struct FipsVNCMacMain {
     static func main() {
+        #if DEBUG
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--probe"), i + 1 < args.count {
             Probe.run(npub: args[i + 1])
-        } else {
-            FipsVNCMacApp.main()
+            return
         }
+        #endif
+        FipsVNCMacApp.main()
     }
 }
+
+#if DEBUG
 
 /// Headless check: dial the npub with RoyalVNCKit and print each phase.
 /// FIPSVNC_KEY picks the key file; FIPSVNC_USER/FIPSVNC_PASS log in;
@@ -39,6 +43,8 @@ enum Probe {
         RunLoop.main.run()
     }
 }
+
+#endif
 
 struct FipsVNCMacApp: App {
     @StateObject private var macs = SavedMacs()

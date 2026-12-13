@@ -58,5 +58,26 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: media.loge.fipsvnc.mac
         PRODUCT_NAME: FIPS VNC
         GENERATE_INFOPLIST_FILE: YES
-        ENABLE_HARDENED_RUNTIME: NO
+        # App Sandbox + hardened runtime: needed for a Mac upload, and the app
+        # gets only network and Bluetooth, not the user's files.
+        ENABLE_HARDENED_RUNTIME: YES
+        CODE_SIGN_ENTITLEMENTS: Mac/FipsVNC-Mac.entitlements
         INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription: "FIPS can link to nearby devices over Bluetooth."
+  FipsVNCTests:
+    type: bundle.unit-test
+    platform: macOS
+    # Pure rules only (no app host, no Keychain).
+    sources:
+      - Tests
+      - path: Shared/KeyStore.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: media.loge.fipsvnc.tests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  FipsVNCTests:
+    build:
+      targets:
+        FipsVNCTests: [test]
+    test:
+      targets: [FipsVNCTests]

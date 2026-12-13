@@ -77,14 +77,20 @@ impl Mesh {
         Ok(addr)
     }
 
-    /// Loopback port spliced to `[npub]:port` over the mesh.
+    /// Loopback port spliced to `[npub]:port` over the mesh. It takes one
+    /// connection, within `stack::FORWARD_WAIT`, then closes.
     pub fn forward(&self, npub: &str, port: u16) -> Result<u16> {
         let peer = self.learn(npub)?;
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let local = listener.local_addr()?.port();
-        self.ctl.cmds.lock().unwrap().push(stack::Cmd::Forward { listener, peer, port });
+        self.ctl.cmds.lock().unwrap().push(stack::Cmd::Forward { listener, peer, port, wait: stack::FORWARD_WAIT });
         Ok(local)
+    }
+
+    /// Close a forward (and its connection) by its loopback port.
+    pub fn unforward(&self, local: u16) {
+        self.ctl.cmds.lock().unwrap().push(stack::Cmd::Unforward { local });
     }
 
     /// Host rig: mesh connections to `port` from `allow` npubs go to `to`.

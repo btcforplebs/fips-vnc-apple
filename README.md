@@ -31,7 +31,15 @@ Plan and decisions: `~/.buzz/RESEARCH/FIPS_VNC_PLAN_2026_12_12.md`.
 - `tools/test_screen.py`: a no-login RFB stand-in for tests (drawn desktop,
   logs clicks). Never a real Mac.
 
-Test launch args (sims): `-fipsvnc.seed "Name|npub"`, `-fipsvnc.autoconnect YES`.
+Test hooks are Debug-only (compiled out of Release): launch args `-fipsvnc.seed "Name|npub"`,
+`-fipsvnc.autoconnect YES`, the Mac's `--probe`, and `FIPSVNC_KEY`.
+
+Safety: a forward's 127.0.0.1 port takes one connection within 10 s, then
+closes (any local app can reach loopback); it also closes on disconnect.
+The Mac app runs in App Sandbox (network + Bluetooth only). The node key is
+made only when the Keychain has none; any other Keychain error stops the
+connect instead of minting a new npub. Unit tests: `cargo test --lib` in
+`core/`, `xcodebuild -scheme FipsVNCTests test` in `apple/`.
 
 ## Build
 

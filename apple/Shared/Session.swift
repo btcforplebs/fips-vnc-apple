@@ -27,6 +27,8 @@ final class Session: NSObject, ObservableObject {
     private var username = ""
     private var password = ""
     private(set) var connection: VNCConnection?
+    /// The own-node route's loopback forward, closed when the session ends.
+    private var forwardPort: UInt16?
 
     var isBusy: Bool {
         switch phase {
@@ -57,6 +59,7 @@ final class Session: NSObject, ObservableObject {
                     await self?.set(.dialing("over this device's FIPS node"))
                     host = "127.0.0.1"
                     port = try Mesh.forward(npub: npub)
+                    await self?.setForward(port)
                 case .fipsNode:
                     guard FipsNodeRoute.isRunning() else {
                         throw Mesh.Failure(message: "FIPS Node isn't on. Turn it on, or switch off \"Use FIPS Node\".")
@@ -67,9 +70,17 @@ final class Session: NSObject, ObservableObject {
                 }
                 await self?.open(host: host, port: port)
             } catch {
+                await self?.closeForward()
                 await self?.set(.failed(error.localizedDescription))
             }
         }
+    }
+
+    private func setForward(_ p: UInt16) { forwardPort = p }
+
+    private func closeForward() {
+        if let p = forwardPort { Mesh.unforward(p) }
+        forwardPort = nil
     }
 
     private func open(host: String, port: UInt16) {
@@ -91,6 +102,7 @@ final class Session: NSObject, ObservableObject {
 
     func disconnect() {
         connection?.disconnect()
+        closeForward()
     }
 }
 
@@ -102,6 +114,7 @@ extension Session: VNCConnectionDelegate {
             guard status == .disconnected else { return }
             self.framebuffer = nil
             self.connection = nil
+            self.closeForward()
             self.set(why.map { .failed($0) } ?? .closed)
         }
     }

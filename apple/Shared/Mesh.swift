@@ -17,15 +17,18 @@ enum Mesh {
     private static let lock = NSLock()
     private static var cachedKey: String?
 
-    static func nsec() -> String {
+    /// Throws when the Keychain can't be read; nothing is cached then, so
+    /// the next try reads again (after unlock, or once access is allowed).
+    static func nsec() throws -> String {
         lock.lock(); defer { lock.unlock() }
         if let k = cachedKey { return k }
-        let k = KeyStore.meshKey { take(fipsvnc_generate_nsec()) ?? "" }
+        let k = try KeyStore.meshKey { take(fipsvnc_generate_nsec()) ?? "" }
         cachedKey = k
         return k
     }
 
-    static var npub: String { take(fipsvnc_npub(nsec())) ?? "" }
+    /// This device's npub, or "" when its key can't be read.
+    static var npub: String { (try? nsec()).flatMap { take(fipsvnc_npub($0)) } ?? "" }
 
     /// `npub`'s mesh address, or nil for a bad npub.
     static func address(of npub: String) -> String? {
@@ -42,7 +45,7 @@ enum Mesh {
     /// Blocks up to ~30 s.
     static func start() throws {
         var err: UnsafeMutablePointer<CChar>?
-        let rc = fipsvnc_start(nsec(), nil, &err)
+        let rc = fipsvnc_start(try nsec(), nil, &err)
         let msg = take(err)
         if rc == 0 || rc == -2 { return }
         throw Failure(message: msg ?? "This device's node would not start (\(rc)).")
@@ -69,5 +72,10 @@ enum Mesh {
         let msg = take(err)
         guard rc > 0 else { throw Failure(message: msg ?? "Could not dial that Mac (\(rc)).") }
         return UInt16(rc)
+    }
+
+    /// Close a forward and its connection (on disconnect).
+    static func unforward(_ local: UInt16) {
+        fipsvnc_unforward(local)
     }
 }
