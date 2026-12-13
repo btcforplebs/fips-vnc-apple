@@ -29,6 +29,8 @@ final class Session: NSObject, ObservableObject {
     private(set) var connection: VNCConnection?
     /// The own-node route's loopback forward, closed when the session ends.
     private var forwardPort: UInt16?
+    /// FIPS Node route only: re-run before the login leaves (audit S3).
+    private var routeCheck: (() throws -> Void)?
 
     var isBusy: Bool {
         switch phase {
@@ -61,12 +63,15 @@ final class Session: NSObject, ObservableObject {
                     port = try Mesh.forward(npub: npub)
                     await self?.setForward(port)
                 case .fipsNode:
-                    guard FipsNodeRoute.isRunning() else {
+                    guard let own = FipsNodeRoute.ownAddress() else {
                         throw Mesh.Failure(message: "FIPS Node isn't on. Turn it on, or switch off \"Use FIPS Node\".")
                     }
                     await self?.set(.dialing("through FIPS Node"))
                     host = try FipsNodeRoute.prepare(npub: npub)
                     port = 5900
+                    let check = { try RouteGuard.check(to: host, own: own) }
+                    try check()
+                    await self?.setRouteCheck(check)
                 }
                 await self?.open(host: host, port: port)
             } catch {
@@ -77,6 +82,7 @@ final class Session: NSObject, ObservableObject {
     }
 
     private func setForward(_ p: UInt16) { forwardPort = p }
+    private func setRouteCheck(_ c: @escaping () throws -> Void) { routeCheck = c }
 
     private func closeForward() {
         if let p = forwardPort { Mesh.unforward(p) }
@@ -103,6 +109,7 @@ final class Session: NSObject, ObservableObject {
     func disconnect() {
         connection?.disconnect()
         closeForward()
+        routeCheck = nil
     }
 }
 
@@ -115,6 +122,8 @@ extension Session: VNCConnectionDelegate {
             self.framebuffer = nil
             self.connection = nil
             self.closeForward()
+            self.routeCheck = nil
+            if case .failed = self.phase { return }   // keep a route-check refusal on screen
             self.set(why.map { .failed($0) } ?? .closed)
         }
     }
@@ -129,6 +138,15 @@ extension Session: VNCConnectionDelegate {
         @unknown default: kind = "login"
         }
         Task { @MainActor in
+            // Audit S3: the route may have changed since the dial; check again
+            // at the moment the login would leave this device.
+            do { try self.routeCheck?() } catch {
+                self.password = ""
+                completion(nil)
+                self.set(.failed(error.localizedDescription))
+                connection.disconnect()
+                return
+            }
             self.set(.asking(kind))
             if self.password.isEmpty {
                 completion(nil)
