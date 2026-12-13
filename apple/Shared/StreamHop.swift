@@ -1,0 +1,178 @@
+import Foundation
+import Darwin
+
+/// The "FIPS Node stream" route (iPhone and iPad): FIPS Node's bridge op
+/// `stream` (fips-apple docs/BRIDGE_CONTRACT.md) gives a one-use 127.0.0.1
+/// port that FIPS Node's own node splices to the Mac's npub:5900. Nothing is
+/// dialed through the kernel's routing, so no LAN, Router Advertisement or
+/// other VPN can carry the login off-mesh (audit S3, by construction).
+///
+/// The hop is strict: this app's first line on the port is the token, and the
+/// node's first line back must be the proof it gave with the offer. Anything
+/// else and the session stops before RoyalVNCKit sends a byte.
+///
+/// RoyalVNCKit dials a host and port itself (it has no way to take our
+/// socket), so the checked socket is spliced to a one-shot loopback port of
+/// ours, the same shape as the own-node route's forward.
+enum StreamHop {
+    struct Offer: Equatable {
+        let local: UInt16
+        let token: String
+        let proof: String
+    }
+
+    struct Refused: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    /// How long RoyalVNCKit has to connect to our loopback port.
+    static let acceptWait: TimeInterval = 10
+
+    /// The bridge's answer to `stream`, or why not (pure, tested).
+    static func parseOffer(_ reply: Data, npub: String, port: UInt16) throws -> Offer {
+        guard let o = (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any], o["op"] as? String == "stream" else {
+            throw Refused(message: "FIPS Node gave no answer it understands. Update FIPS Node.")
+        }
+        if let e = o["error"] as? String {
+            switch e {
+            case "not_connected": throw Refused(message: "FIPS Node isn't connected to the mesh yet.")
+            case "unsupported": throw Refused(message: "This FIPS Node can't open streams. Update FIPS Node.")
+            default: throw Refused(message: "FIPS Node refused the stream (\(e)).")
+            }
+        }
+        guard o["ok"] as? String == "stream", o["npub"] as? String == npub, (o["port"] as? NSNumber)?.intValue == Int(port),
+              let l = (o["local"] as? NSNumber)?.intValue, let local = UInt16(exactly: l), local > 0,
+              let token = o["token"] as? String, isToken(token), let proof = o["proof"] as? String, isToken(proof)
+        else { throw Refused(message: "FIPS Node's stream answer didn't match the request.") }
+        return Offer(local: local, token: token, proof: proof)
+    }
+
+    static func isToken(_ s: String) -> Bool {
+        s.utf8.count == 32 && s.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    /// Ask FIPS Node's bridge for a stream to `npub:port`.
+    static func ask(npub: String, port: UInt16, timeout: TimeInterval = 3) throws -> Offer {
+        var n = npub.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if n.hasSuffix(".") { n.removeLast() }
+        if n.hasSuffix(".fips") { n.removeLast(5) }
+        let req = Array(#"{"v":1,"op":"stream","npub":"\#(n)","port":\#(port),"app":"FIPS VNC"}"#.utf8)
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { throw Refused(message: "No socket for FIPS Node's bridge.") }
+        defer { close(fd) }
+        var tv = timeval(tv_sec: Int(timeout), tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        var addr = loopback(4240)
+        // connect(): only the bridge's own address and port can answer.
+        let ok = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 }
+        }
+        guard ok, send(fd, req, req.count, 0) == req.count else { throw Refused(message: "FIPS Node isn't on.") }
+        var buf = [UInt8](repeating: 0, count: 2048)
+        let got = recv(fd, &buf, buf.count, 0)
+        guard got > 0 else { throw Refused(message: "FIPS Node isn't on. Turn it on, or switch off \"Use FIPS Node\".") }
+        return try parseOffer(Data(buf[..<got]), npub: n, port: port)
+    }
+
+    /// Connect to the offer's port, send the token, check the proof. The
+    /// returned socket is spliced to the Mac's npub:port.
+    static func open(_ offer: Offer, timeout: TimeInterval = 5) throws -> Int32 {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw Refused(message: "No socket for the stream.") }
+        var tv = timeval(tv_sec: Int(timeout), tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        var addr = loopback(offer.local)
+        let ok = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 }
+        }
+        let line = Array("\(offer.token)\n".utf8)
+        guard ok, send(fd, line, line.count, 0) == line.count, let back = readLine(fd), back == offer.proof else {
+            close(fd)
+            throw Refused(message: "FIPS Node's stream didn't prove itself, so nothing was sent.")
+        }
+        tv = timeval(tv_sec: 0, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        return fd
+    }
+
+    /// One line (at most 64 bytes), read a byte at a time so nothing after the
+    /// newline is consumed.
+    static func readLine(_ fd: Int32) -> String? {
+        var out: [UInt8] = []
+        var b: UInt8 = 0
+        while out.count <= 64 {
+            guard recv(fd, &b, 1, 0) == 1 else { return nil }
+            if b == 10 { return String(decoding: out, as: UTF8.self) }
+            out.append(b)
+        }
+        return nil
+    }
+
+    /// A one-shot 127.0.0.1 port spliced to `upstream` (which it owns): the
+    /// first loopback connection within `acceptWait` gets it, then the port
+    /// closes. Returns the port.
+    static func forward(_ upstream: Int32) throws -> UInt16 {
+        let l = socket(AF_INET, SOCK_STREAM, 0)
+        guard l >= 0 else { close(upstream); throw Refused(message: "No local socket.") }
+        var addr = loopback(0)
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(l, $0, len) == 0 && listen(l, 1) == 0 && getsockname(l, $0, &len) == 0
+            }
+        }
+        guard bound else { close(l); close(upstream); throw Refused(message: "No local port.") }
+        let port = UInt16(bigEndian: addr.sin_port)
+        Thread.detachNewThread {
+            var pfd = pollfd(fd: l, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&pfd, 1, Int32(acceptWait * 1000)) == 1
+            let c = ready ? accept(l, nil, nil) : -1
+            close(l)
+            guard c >= 0 else { close(upstream); return }
+            var one: Int32 = 1
+            setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            splice(c, upstream)
+        }
+        return port
+    }
+
+    /// Copy both ways until either side ends, then close both.
+    static func splice(_ a: Int32, _ b: Int32) {
+        let done = DispatchGroup()
+        for (from, to) in [(a, b), (b, a)] {
+            done.enter()
+            Thread.detachNewThread {
+                var buf = [UInt8](repeating: 0, count: 64 * 1024)
+                while true {
+                    let n = recv(from, &buf, buf.count, 0)
+                    if n <= 0 { break }
+                    var off = 0
+                    while off < n {
+                        let w = buf.withUnsafeBytes { send(to, $0.baseAddress! + off, n - off, 0) }
+                        if w <= 0 { break }
+                        off += w
+                    }
+                    if off < n { break }
+                }
+                shutdown(to, SHUT_WR)
+                shutdown(from, SHUT_RD)
+                done.leave()
+            }
+        }
+        done.wait()
+        close(a)
+        close(b)
+    }
+
+    static func loopback(_ port: UInt16) -> sockaddr_in {
+        var a = sockaddr_in()
+        a.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        a.sin_family = sa_family_t(AF_INET)
+        a.sin_port = in_port_t(port).bigEndian
+        a.sin_addr.s_addr = inet_addr("127.0.0.1")
+        return a
+    }
+}

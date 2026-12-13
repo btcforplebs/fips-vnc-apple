@@ -66,7 +66,11 @@ enum RouteGuard {
     }
 
     /// The interface index the kernel's route for `dst` uses (PF_ROUTE RTM_GET).
+    /// macOS only: the iOS SDK has no `net/route.h`, and on iPhone and iPad
+    /// "Use FIPS Node" is the bridge stream, which never uses kernel routing.
+    /// Elsewhere this is nil, so `check` refuses (fails closed).
     static func routeInterface(to dst: String) -> UInt32? {
+        #if os(macOS)
         var to = sockaddr_in6()
         to.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
         to.sin6_family = sa_family_t(AF_INET6)
@@ -106,6 +110,9 @@ enum RouteGuard {
             return UInt32(idx)
         }
         return nil
+        #else
+        return nil
+        #endif
     }
 
     /// The source address the kernel picks for `dst` right now, canonical form.

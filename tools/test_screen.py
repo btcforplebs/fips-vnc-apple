@@ -65,7 +65,7 @@ def fips_address(npub):
 ap = argparse.ArgumentParser()
 ap.add_argument("port", nargs="?", type=int, default=5901)
 ap.add_argument("--bind", default="127.0.0.1")
-ap.add_argument("--allow", action="append", default=[], metavar="NPUB")
+ap.add_argument("--allow", action="append", default=[], metavar="NPUB_OR_FD")
 ap.add_argument("--own", metavar="NPUB_OR_FD", help="this node's npub or fd address; required with an allow list")
 ap.add_argument("--address-of", metavar="NPUB", help="print the npub's fd address and exit")
 args = ap.parse_args()
@@ -73,7 +73,10 @@ if args.address_of:
     print(fips_address(args.address_of))
     sys.exit(0)
 PORT = args.port
-ALLOWED = {fips_address(n): n for n in args.allow}
+def address_or_npub(x):
+    return fips_address(x) if x.lower().startswith("npub") else ipaddress.IPv6Address(x)
+
+ALLOWED = {address_or_npub(n): n for n in args.allow}
 if not ALLOWED and not ipaddress.ip_address(args.bind).is_loopback:
     sys.exit("refusing a non-loopback bind with no --allow: FIPS lets any npub reach an open port")
 OWN = None

@@ -16,7 +16,22 @@ final class Session: NSObject, ObservableObject {
     enum Phase: Equatable {
         case idle, starting, dialing(String), asking(String), connected(String), failed(String), closed
     }
-    enum Route: String { case ownNode, fipsNode }
+    enum Route: String {
+        case ownNode
+        /// FIPS Node's tunnel, dialed through the kernel (the Mac): RouteGuard.
+        case fipsNode
+        /// FIPS Node's bridge `stream` (iPhone, iPad): never the kernel's routing.
+        case fipsNodeStream
+
+        /// "Use FIPS Node" on this platform.
+        static var viaFipsNode: Route {
+            #if os(iOS)
+            .fipsNodeStream
+            #else
+            .fipsNode
+            #endif
+        }
+    }
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var framebuffer: VNCFramebuffer?
@@ -76,6 +91,12 @@ final class Session: NSObject, ObservableObject {
                     let check = { try RouteGuard.check(to: host, own: own) }
                     try check()
                     await self?.setRouteCheck(check)
+                case .fipsNodeStream:
+                    await self?.set(.dialing("through FIPS Node"))
+                    let offer = try StreamHop.ask(npub: npub, port: 5900)
+                    let fd = try StreamHop.open(offer)
+                    host = "127.0.0.1"
+                    port = try StreamHop.forward(fd)
                 }
                 await self?.open(host: host, port: port)
             } catch {

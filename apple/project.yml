@@ -77,6 +77,7 @@ targets:
       - Tests
       - path: Shared/KeyStore.swift
       - path: Shared/RouteGuard.swift
+      - path: Shared/StreamHop.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: media.loge.fipsvnc.tests
