@@ -23,6 +23,9 @@ targets:
     sources: [Shared, iOS]
     dependencies:
       - package: RoyalVNCKit
+        # A dynamic framework: without embedding, the app dies at launch
+        # outside Xcode's build folder (dyld: RoyalVNCKit not loaded).
+        embed: true
       - framework: ../core/build/FipsVNCCore.xcframework
         embed: false
       - sdk: CoreBluetooth.framework
@@ -48,6 +51,9 @@ targets:
     sources: [Shared, Mac]
     dependencies:
       - package: RoyalVNCKit
+        # A dynamic framework: without embedding, the app dies at launch
+        # outside Xcode's build folder (dyld: RoyalVNCKit not loaded).
+        embed: true
       - framework: ../core/build/FipsVNCCore.xcframework
         embed: false
       - sdk: CoreBluetooth.framework
