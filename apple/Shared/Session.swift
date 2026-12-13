@@ -31,6 +31,8 @@ final class Session: NSObject, ObservableObject {
     private var forwardPort: UInt16?
     /// FIPS Node route only: re-run before the login leaves (audit S3).
     private var routeCheck: (() throws -> Void)?
+    /// The route this session dialed; FIPS Node's needs `routeCheck` (Tron L1).
+    private var route: Route?
 
     var isBusy: Bool {
         switch phase {
@@ -50,6 +52,8 @@ final class Session: NSObject, ObservableObject {
         username = user
         self.password = password
         set(.starting)
+        self.route = route
+        routeCheck = nil
         Task.detached { [weak self] in
             do {
                 let host: String
@@ -83,6 +87,22 @@ final class Session: NSObject, ObservableObject {
 
     private func setForward(_ p: UInt16) { forwardPort = p }
     private func setRouteCheck(_ c: @escaping () throws -> Void) { routeCheck = c }
+
+    /// Audit S3 at the moments anything typed could leave: a FIPS Node session
+    /// with no check on record is refused, never waved through (Tron L1).
+    private func checkRoute() throws {
+        guard route == .fipsNode else { return }
+        guard let c = routeCheck else { throw RouteGuard.Refusal.noRoute }
+        try c()
+    }
+
+    /// Stop a session whose route failed the check, keeping the reason on screen.
+    private func refuse(_ error: Error, _ connection: VNCConnection) {
+        password = ""
+        framebuffer = nil
+        set(.failed(error.localizedDescription))
+        connection.disconnect()
+    }
 
     private func closeForward() {
         if let p = forwardPort { Mesh.unforward(p) }
@@ -118,7 +138,8 @@ extension Session: VNCConnectionDelegate {
         let status = connectionState.status
         let why = connectionState.error.map { $0.localizedDescription }
         Task { @MainActor in
-            guard status == .disconnected else { return }
+            // A late event from an earlier connection must not clear this one's state (Tron L1).
+            guard status == .disconnected, connection === self.connection else { return }
             self.framebuffer = nil
             self.connection = nil
             self.closeForward()
@@ -140,11 +161,9 @@ extension Session: VNCConnectionDelegate {
         Task { @MainActor in
             // Audit S3: the route may have changed since the dial; check again
             // at the moment the login would leave this device.
-            do { try self.routeCheck?() } catch {
-                self.password = ""
+            do { try self.checkRoute() } catch {
                 completion(nil)
-                self.set(.failed(error.localizedDescription))
-                connection.disconnect()
+                self.refuse(error, connection)
                 return
             }
             self.set(.asking(kind))
@@ -161,6 +180,12 @@ extension Session: VNCConnectionDelegate {
 
     nonisolated func connection(_ connection: VNCConnection, didCreateFramebuffer framebuffer: VNCFramebuffer) {
         Task { @MainActor in
+            // A no-login server never asks for credentials; check before keys
+            // and clicks can flow (Tron L2).
+            do { try self.checkRoute() } catch {
+                self.refuse(error, connection)
+                return
+            }
             self.framebuffer = framebuffer
             self.set(.connected("\(Int(framebuffer.size.width))×\(Int(framebuffer.size.height))"))
         }

@@ -9,7 +9,7 @@ the mesh. Never used against a real Mac; Logen's Mac asks for its login.
 On a stock upstream FIPS node (fips0 TUN), serve the mesh the upstream way:
 bind the fixed port on [::] and let the app itself decide who may stay.
 
-    python3 tools/test_screen.py 5900 --bind :: --allow npub1... [--allow ...]
+    python3 tools/test_screen.py 5900 --bind :: --own <this node's npub> --allow npub1... [--allow ...]
 
 FIPS has no per-port access control ("not an authorization boundary"), so
 the app checks the caller: the engine rebuilds every inbound packet's source
@@ -17,6 +17,12 @@ from the authenticated session key, so a peer's fd address IS its npub
 (fd + first 15 bytes of SHA-256 of the key). A caller not on --allow is
 closed before the first RFB byte. Without --allow, a non-loopback bind is
 refused, so the screen is never open to the whole mesh by accident.
+
+The peer address only means "this npub" when the packet came in over FIPS:
+a LAN host with an on-link route for an fd /64 could arrive on eth0 using an
+allowed npub's address (Tron S1 on e142d5b). So the connection's LOCAL
+address must be this node's own fd address (--own, an npub or fd address),
+which only fips0 holds; binding [::] without --own is refused.
 """
 import argparse, hashlib, ipaddress, socket, struct, sys, threading, time
 from PIL import Image, ImageDraw, ImageFont
@@ -60,6 +66,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("port", nargs="?", type=int, default=5901)
 ap.add_argument("--bind", default="127.0.0.1")
 ap.add_argument("--allow", action="append", default=[], metavar="NPUB")
+ap.add_argument("--own", metavar="NPUB_OR_FD", help="this node's npub or fd address; required with an allow list")
 ap.add_argument("--address-of", metavar="NPUB", help="print the npub's fd address and exit")
 args = ap.parse_args()
 if args.address_of:
@@ -69,6 +76,11 @@ PORT = args.port
 ALLOWED = {fips_address(n): n for n in args.allow}
 if not ALLOWED and not ipaddress.ip_address(args.bind).is_loopback:
     sys.exit("refusing a non-loopback bind with no --allow: FIPS lets any npub reach an open port")
+OWN = None
+if args.own:
+    OWN = fips_address(args.own) if args.own.lower().startswith("npub") else ipaddress.IPv6Address(args.own)
+elif ALLOWED:
+    sys.exit("--allow needs --own: a caller's address only names its npub if it arrived over FIPS")
 
 def font(size):
     for f in ("/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/Helvetica.ttc"):
@@ -194,6 +206,10 @@ print(f"test screen on [{args.bind}]:{PORT}, allow {sorted(ALLOWED.values()) or 
 while True:
     conn, peer = s.accept()
     who = caller(peer)
+    if OWN is not None and caller(conn.getsockname()) != OWN:
+        print(f"REFUSED {who}: arrived on {caller(conn.getsockname())}, not this node's FIPS address", flush=True)
+        conn.close()
+        continue
     if ALLOWED and who not in ALLOWED:
         print(f"REFUSED {who}: not on the allow list", flush=True)
         conn.close()

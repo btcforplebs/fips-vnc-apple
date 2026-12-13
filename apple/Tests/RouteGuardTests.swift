@@ -35,4 +35,40 @@ final class RouteGuardTests: XCTestCase {
         }
         XCTAssertThrowsError(try RouteGuard.check(to: "::1", own: "not-an-address"))
     }
+
+    // Tron M1: the route's interface must be the one holding FIPS Node's address.
+    func testRouteForLoopbackLeavesByLo0() {
+        XCTAssertEqual(RouteGuard.routeInterface(to: "::1"), if_nametoindex("lo0"))
+        XCTAssertEqual(RouteGuard.interfaces(holding: "::1"), [if_nametoindex("lo0")])
+    }
+
+    func testRightSourceButWrongInterfaceIsRefused() {
+        // Rogue on-link route on en0: source is still FIPS Node's address,
+        // but the packets would leave by another interface.
+        let own = "fd93:2035:439e:7be7:ab1a:b1dd:4549:250b"
+        XCTAssertThrowsError(try RouteGuard.check(to: "fd4f::1", own: own, source: { _ in own },
+                                                  routeIndex: { _ in 4 }, holders: { _ in [21] })) {
+            XCTAssertEqual($0 as? RouteGuard.Refusal, .wrongInterface(RouteGuard.ifName(4)))
+        }
+        XCTAssertNoThrow(try RouteGuard.check(to: "fd4f::1", own: own, source: { _ in own },
+                                              routeIndex: { _ in 21 }, holders: { _ in [21] }))
+    }
+
+    func testOwnAddressOnTwoInterfacesIsRefused() {
+        let own = "fd93:2035:439e:7be7:ab1a:b1dd:4549:250b"
+        XCTAssertThrowsError(try RouteGuard.check(to: "fd4f::1", own: own, source: { _ in own },
+                                                  routeIndex: { _ in 21 }, holders: { _ in [21, 22] })) {
+            XCTAssertEqual($0 as? RouteGuard.Refusal, .addressNotUnique(2))
+        }
+        XCTAssertThrowsError(try RouteGuard.check(to: "fd4f::1", own: own, source: { _ in own },
+                                                  routeIndex: { _ in 21 }, holders: { _ in [] }))
+    }
+
+    func testNoRouteAnswerIsRefused() {
+        let own = "fd93:2035:439e:7be7:ab1a:b1dd:4549:250b"
+        XCTAssertThrowsError(try RouteGuard.check(to: "fd4f::1", own: own, source: { _ in own },
+                                                  routeIndex: { _ in nil }, holders: { _ in [21] })) {
+            XCTAssertEqual($0 as? RouteGuard.Refusal, .noRoute)
+        }
+    }
 }
