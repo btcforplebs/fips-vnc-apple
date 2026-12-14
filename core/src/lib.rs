@@ -3,6 +3,7 @@
 //! the far Mac's Screen Sharing over the mesh; `serve` is the host rig.
 
 pub mod config;
+pub mod keyfile;
 pub mod stack;
 mod c_api;
 
