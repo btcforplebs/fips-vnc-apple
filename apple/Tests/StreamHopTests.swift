@@ -47,13 +47,44 @@ final class StreamHopTests: XCTestCase {
         let (p, got) = fakeNode(answer: prf)
         let fd = try StreamHop.open(.init(local: p, token: tok, proof: prf))
         wait(for: [got], timeout: 2)
-        let local = try StreamHop.forward(fd)
+        let fwd = try StreamHop.forward(fd)
         let c = socket(AF_INET, SOCK_STREAM, 0)
-        var a = StreamHop.loopback(local)
+        var a = StreamHop.loopback(fwd.port)
         XCTAssertEqual(withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(c, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }, 0)
         let hi = Array("RFB 003.008\n".utf8); XCTAssertEqual(send(c, hi, hi.count, 0), hi.count)
         XCTAssertEqual(StreamHop.readLine(c), "RFB 003.008", "bytes cross the splice both ways")
+        XCTAssertFalse(connects(fwd.port), "one-shot: the port took its one connection and closed")
+        var tv = timeval(tv_sec: 2, tv_usec: 0)   // a broken cancel fails, never hangs
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        fwd.cancel()   // disconnect mid-splice: both sides end
+        var b: UInt8 = 0
+        XCTAssertEqual(recv(c, &b, 1, 0), 0, "cancel ends a running splice (EOF, not a timeout)")
+        XCTAssertTrue(waitDead(fwd))
         close(c)
+    }
+
+    func connects(_ port: UInt16) -> Bool {
+        let c = socket(AF_INET, SOCK_STREAM, 0); defer { close(c) }
+        var a = StreamHop.loopback(port)
+        return withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(c, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } } == 0
+    }
+
+    func waitDead(_ f: StreamHop.Forward) -> Bool {
+        for _ in 0..<40 where f.isLive { usleep(50_000) }
+        return !f.isLive
+    }
+
+    /// Tron M1: a disconnect before RoyalVNCKit connects closes the port now,
+    /// not after acceptWait.
+    func testCancelClosesTheUnusedPortAtOnce() throws {
+        var sv: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &sv), 0)
+        defer { close(sv[1]) }
+        let fwd = try StreamHop.forward(sv[0])
+        XCTAssertTrue(fwd.isLive)
+        fwd.cancel()
+        XCTAssertTrue(waitDead(fwd), "closed well inside acceptWait")
+        XCTAssertFalse(connects(fwd.port), "nobody can take the port after cancel")
     }
 
     func testWrongProofStopsBeforeAnythingIsSent() {

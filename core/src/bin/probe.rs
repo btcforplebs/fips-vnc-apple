@@ -10,14 +10,7 @@ fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let key = args.next().ok_or_else(|| anyhow::anyhow!("usage: fips-vnc-probe <key-file> <host-npub>"))?;
     let host = args.next().ok_or_else(|| anyhow::anyhow!("usage: fips-vnc-probe <key-file> <host-npub>"))?;
-    let nsec = match std::fs::read_to_string(&key) {
-        Ok(k) => k.trim().to_owned(),
-        Err(_) => {
-            let k = fipsvnc::generate_nsec();
-            std::fs::write(&key, &k)?;
-            k
-        }
-    };
+    let nsec = fipsvnc::keyfile::load_or_create(key.as_ref(), fipsvnc::generate_nsec)?;
     let mesh = fipsvnc::Mesh::start(&nsec, fipsvnc::config::STARTER)?;
     println!("client npub {} address {}", mesh.npub(), mesh.address());
     mesh.wait_for_peer(Duration::from_secs(30))?;

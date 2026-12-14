@@ -113,8 +113,59 @@ enum StreamHop {
 
     /// A one-shot 127.0.0.1 port spliced to `upstream` (which it owns): the
     /// first loopback connection within `acceptWait` gets it, then the port
-    /// closes. Returns the port.
-    static func forward(_ upstream: Int32) throws -> UInt16 {
+    /// closes. `cancel()` closes the port at once (or ends the splice), so a
+    /// disconnect never leaves a loopback port open (Tron M1).
+    final class Forward {
+        let port: UInt16
+        private let lock = NSLock()
+        private var live = true          // false once the thread has closed everything
+        private var cancelled = false
+        private var conn: Int32 = -1     // the accepted loopback connection
+        private let upstream: Int32
+        private let wakeR: Int32, wakeW: Int32
+
+        fileprivate init(port: UInt16, listener l: Int32, upstream: Int32, wake: (Int32, Int32)) {
+            self.port = port
+            self.upstream = upstream
+            (wakeR, wakeW) = wake
+            Thread.detachNewThread { [self] in run(l) }
+        }
+
+        private func run(_ l: Int32) {
+            var pfd = [pollfd(fd: l, events: Int16(POLLIN), revents: 0), pollfd(fd: wakeR, events: Int16(POLLIN), revents: 0)]
+            let ready = poll(&pfd, 2, Int32(StreamHop.acceptWait * 1000)) > 0 && pfd[0].revents & Int16(POLLIN) != 0
+            lock.lock()
+            let c = (ready && !cancelled) ? accept(l, nil, nil) : -1
+            close(l)
+            if c >= 0 { conn = c }
+            lock.unlock()
+            if c >= 0 {
+                var one: Int32 = 1
+                setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+                StreamHop.splice(c, upstream, close: false)
+            }
+            lock.lock()
+            if c >= 0 { close(c) }
+            close(upstream); close(wakeR); close(wakeW)
+            conn = -1; live = false
+            lock.unlock()
+        }
+
+        /// Close the port now; a splice already running ends too.
+        func cancel() {
+            lock.lock(); defer { lock.unlock() }
+            guard live, !cancelled else { return }
+            cancelled = true
+            var b: UInt8 = 1
+            _ = write(wakeW, &b, 1)
+            if conn >= 0 { shutdown(conn, SHUT_RDWR); shutdown(upstream, SHUT_RDWR) }
+        }
+
+        /// True until the port and both sockets are closed (tests).
+        var isLive: Bool { lock.lock(); defer { lock.unlock() }; return live }
+    }
+
+    static func forward(_ upstream: Int32) throws -> Forward {
         let l = socket(AF_INET, SOCK_STREAM, 0)
         guard l >= 0 else { close(upstream); throw Refused(message: "No local socket.") }
         var addr = loopback(0)
@@ -124,23 +175,13 @@ enum StreamHop {
                 bind(l, $0, len) == 0 && listen(l, 1) == 0 && getsockname(l, $0, &len) == 0
             }
         }
-        guard bound else { close(l); close(upstream); throw Refused(message: "No local port.") }
-        let port = UInt16(bigEndian: addr.sin_port)
-        Thread.detachNewThread {
-            var pfd = pollfd(fd: l, events: Int16(POLLIN), revents: 0)
-            let ready = poll(&pfd, 1, Int32(acceptWait * 1000)) == 1
-            let c = ready ? accept(l, nil, nil) : -1
-            close(l)
-            guard c >= 0 else { close(upstream); return }
-            var one: Int32 = 1
-            setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-            splice(c, upstream)
-        }
-        return port
+        var wake: [Int32] = [-1, -1]
+        guard bound, pipe(&wake) == 0 else { close(l); close(upstream); throw Refused(message: "No local port.") }
+        return Forward(port: UInt16(bigEndian: addr.sin_port), listener: l, upstream: upstream, wake: (wake[0], wake[1]))
     }
 
     /// Copy both ways until either side ends, then close both.
-    static func splice(_ a: Int32, _ b: Int32) {
+    static func splice(_ a: Int32, _ b: Int32, close closeBoth: Bool = true) {
         let done = DispatchGroup()
         for (from, to) in [(a, b), (b, a)] {
             done.enter()
@@ -163,8 +204,7 @@ enum StreamHop {
             }
         }
         done.wait()
-        close(a)
-        close(b)
+        if closeBoth { close(a); close(b) }
     }
 
     static func loopback(_ port: UInt16) -> sockaddr_in {

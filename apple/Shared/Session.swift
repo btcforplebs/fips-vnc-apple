@@ -44,6 +44,8 @@ final class Session: NSObject, ObservableObject {
     private(set) var connection: VNCConnection?
     /// The own-node route's loopback forward, closed when the session ends.
     private var forwardPort: UInt16?
+    /// The FIPS Node stream route's loopback port, closed the same way (Tron M1).
+    private var streamForward: StreamHop.Forward?
     /// FIPS Node route only: re-run before the login leaves (audit S3).
     private var routeCheck: (() throws -> Void)?
     /// The route this session dialed; FIPS Node's needs `routeCheck` (Tron L1).
@@ -96,7 +98,9 @@ final class Session: NSObject, ObservableObject {
                     let offer = try StreamHop.ask(npub: npub, port: 5900)
                     let fd = try StreamHop.open(offer)
                     host = "127.0.0.1"
-                    port = try StreamHop.forward(fd)
+                    let fwd = try StreamHop.forward(fd)
+                    port = fwd.port
+                    await self?.setStreamForward(fwd)
                 }
                 await self?.open(host: host, port: port)
             } catch {
@@ -107,6 +111,7 @@ final class Session: NSObject, ObservableObject {
     }
 
     private func setForward(_ p: UInt16) { forwardPort = p }
+    private func setStreamForward(_ f: StreamHop.Forward) { streamForward = f }
     private func setRouteCheck(_ c: @escaping () throws -> Void) { routeCheck = c }
 
     /// Audit S3 at the moments anything typed could leave: a FIPS Node session
@@ -128,6 +133,8 @@ final class Session: NSObject, ObservableObject {
     private func closeForward() {
         if let p = forwardPort { Mesh.unforward(p) }
         forwardPort = nil
+        streamForward?.cancel()
+        streamForward = nil
     }
 
     private func open(host: String, port: UInt16) {
