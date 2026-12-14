@@ -5,12 +5,85 @@ cyan dot and is logged, so a still proves both picture and pointer crossed
 the mesh. Never used against a real Mac; Logen's Mac asks for its login.
 
     python3 tools/test_screen.py [port]   (default 5901, 127.0.0.1 only)
+
+On a stock upstream FIPS node (fips0 TUN), serve the mesh the upstream way:
+bind the fixed port on [::] and let the app itself decide who may stay.
+
+    python3 tools/test_screen.py 5900 --bind :: --own <this node's npub> --allow npub1... [--allow ...]
+
+FIPS has no per-port access control ("not an authorization boundary"), so
+the app checks the caller: the engine rebuilds every inbound packet's source
+from the authenticated session key, so a peer's fd address IS its npub
+(fd + first 15 bytes of SHA-256 of the key). A caller not on --allow is
+closed before the first RFB byte. Without --allow, a non-loopback bind is
+refused, so the screen is never open to the whole mesh by accident.
+
+The peer address only means "this npub" when the packet came in over FIPS:
+a LAN host with an on-link route for an fd /64 could arrive on eth0 using an
+allowed npub's address (Tron S1 on e142d5b). So the connection's LOCAL
+address must be this node's own fd address (--own, an npub or fd address),
+which only fips0 holds; binding [::] without --own is refused.
 """
-import socket, struct, sys, threading, time
+import argparse, hashlib, ipaddress, socket, struct, sys, threading, time
 from PIL import Image, ImageDraw, ImageFont
 
 W, H = 1280, 800
-PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 5901
+
+B32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+def npub_key(npub):
+    """bech32 'npub1...' -> 32-byte x-only key (checksum verified)."""
+    npub = npub.strip().lower()
+    if npub.endswith(".fips"):
+        npub = npub[:-5]
+    hrp, _, data = npub.rpartition("1")
+    if hrp != "npub" or any(c not in B32 for c in data):
+        raise ValueError(f"not an npub: {npub}")
+    v = [B32.index(c) for c in data]
+    g = [0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3]
+    chk = 1
+    for x in [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp] + v:
+        top = chk >> 25
+        chk = (chk & 0x1FFFFFF) << 5 ^ x
+        for i in range(5):
+            chk ^= g[i] if (top >> i) & 1 else 0
+    if chk != 1:
+        raise ValueError(f"bad npub checksum: {npub}")
+    acc, bits, out = 0, 0, bytearray()
+    for x in v[:-6]:
+        acc, bits = (acc << 5) | x, bits + 5
+        while bits >= 8:
+            bits -= 8
+            out.append((acc >> bits) & 0xFF)
+    if len(out) != 32:
+        raise ValueError(f"npub is not 32 bytes: {npub}")
+    return bytes(out)
+
+def fips_address(npub):
+    return ipaddress.IPv6Address(b"\xfd" + hashlib.sha256(npub_key(npub)).digest()[:15])
+
+ap = argparse.ArgumentParser()
+ap.add_argument("port", nargs="?", type=int, default=5901)
+ap.add_argument("--bind", default="127.0.0.1")
+ap.add_argument("--allow", action="append", default=[], metavar="NPUB_OR_FD")
+ap.add_argument("--own", metavar="NPUB_OR_FD", help="this node's npub or fd address; required with an allow list")
+ap.add_argument("--address-of", metavar="NPUB", help="print the npub's fd address and exit")
+args = ap.parse_args()
+if args.address_of:
+    print(fips_address(args.address_of))
+    sys.exit(0)
+PORT = args.port
+def address_or_npub(x):
+    return fips_address(x) if x.lower().startswith("npub") else ipaddress.IPv6Address(x)
+
+ALLOWED = {address_or_npub(n): n for n in args.allow}
+if not ALLOWED and not ipaddress.ip_address(args.bind).is_loopback:
+    sys.exit("refusing a non-loopback bind with no --allow: FIPS lets any npub reach an open port")
+OWN = None
+if args.own:
+    OWN = fips_address(args.own) if args.own.lower().startswith("npub") else ipaddress.IPv6Address(args.own)
+elif ALLOWED:
+    sys.exit("--allow needs --own: a caller's address only names its npub if it arrived over FIPS")
 
 def font(size):
     for f in ("/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/Helvetica.ttc"):
@@ -120,12 +193,29 @@ class Client(threading.Thread):
         finally:
             c.close()
 
-s = socket.socket()
+def caller(peer):
+    """The peer's address with any IPv4-mapped form and zone dropped."""
+    a = ipaddress.ip_address(peer[0].split("%")[0])
+    return a.ipv4_mapped or a if isinstance(a, ipaddress.IPv6Address) else a
+
+fam = socket.AF_INET6 if ":" in args.bind else socket.AF_INET
+s = socket.socket(fam)
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("127.0.0.1", PORT))
+if fam == socket.AF_INET6:
+    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+s.bind((args.bind, PORT))
 s.listen()
-print(f"test screen on 127.0.0.1:{PORT}", flush=True)
+print(f"test screen on [{args.bind}]:{PORT}, allow {sorted(ALLOWED.values()) or 'loopback only'}", flush=True)
 while True:
-    conn, _ = s.accept()
-    print("client connected", flush=True)
+    conn, peer = s.accept()
+    who = caller(peer)
+    if OWN is not None and caller(conn.getsockname()) != OWN:
+        print(f"REFUSED {who}: arrived on {caller(conn.getsockname())}, not this node's FIPS address", flush=True)
+        conn.close()
+        continue
+    if ALLOWED and who not in ALLOWED:
+        print(f"REFUSED {who}: not on the allow list", flush=True)
+        conn.close()
+        continue
+    print(f"client connected from {who} ({ALLOWED.get(who, 'loopback')})", flush=True)
     Client(conn).start()

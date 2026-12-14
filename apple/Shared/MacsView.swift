@@ -73,7 +73,7 @@ struct MacsView: View {
         .task { fipsNodeOn = await Task.detached { FipsNodeRoute.isRunning() }.value }
         .sheet(item: $editing) { mac in EditMacSheet(mac: mac).environmentObject(macs) }
         .sheet(item: $connecting) { mac in
-            ConnectSheet(mac: mac, route: useFipsNode ? .fipsNode : .ownNode)
+            ConnectSheet(mac: mac, route: useFipsNode ? .viaFipsNode : .ownNode)
                 .environmentObject(macs).environmentObject(session)
         }
     }
@@ -191,7 +191,7 @@ struct ConnectSheet: View {
                 Image(systemName: "desktopcomputer").font(.title2).foregroundStyle(Theme.cyan)
                 VStack(alignment: .leading) {
                     Text(mac.name).font(.title2.weight(.semibold)).foregroundStyle(Theme.textPrimary)
-                    Text(route == .fipsNode ? "Through FIPS Node" : "Through this app's FIPS node")
+                    Text(route != .ownNode ? "Through FIPS Node" : "Through this app's FIPS node")
                         .font(.footnote).foregroundStyle(Theme.textSecondary)
                 }
             }
