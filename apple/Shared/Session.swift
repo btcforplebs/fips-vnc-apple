@@ -50,6 +50,8 @@ final class Session: NSObject, ObservableObject {
     private var routeCheck: (() throws -> Void)?
     /// The route this session dialed; FIPS Node's needs `routeCheck` (Tron L1).
     private var route: Route?
+    /// The dial in flight; Cancel retires it before it can log in.
+    private var dial = DialGate()
 
     var isBusy: Bool {
         switch phase {
@@ -71,6 +73,7 @@ final class Session: NSObject, ObservableObject {
         set(.starting)
         self.route = route
         routeCheck = nil
+        let ticket = dial.begin()
         Task.detached { [weak self] in
             do {
                 let host: String
@@ -79,40 +82,50 @@ final class Session: NSObject, ObservableObject {
                 case .ownNode:
                     try Mesh.start()
                     try Mesh.waitForPeer()
-                    await self?.set(.dialing("over this device's FIPS node"))
+                    await self?.dialing("over this device's FIPS node", ticket)
                     host = "127.0.0.1"
                     port = try Mesh.forward(npub: npub)
-                    await self?.setForward(port)
+                    await self?.setForward(port, ticket)
                 case .fipsNode:
                     guard let own = FipsNodeRoute.ownAddress() else {
                         throw Mesh.Failure(message: "FIPS Node isn't on. Turn it on, or switch off \"Use FIPS Node\".")
                     }
-                    await self?.set(.dialing("through FIPS Node"))
+                    await self?.dialing("through FIPS Node", ticket)
                     host = try FipsNodeRoute.prepare(npub: npub)
                     port = 5900
                     let check = { try RouteGuard.check(to: host, own: own) }
                     try check()
-                    await self?.setRouteCheck(check)
+                    await self?.setRouteCheck(check, ticket)
                 case .fipsNodeStream:
-                    await self?.set(.dialing("through FIPS Node"))
+                    await self?.dialing("through FIPS Node", ticket)
                     let offer = try StreamHop.ask(npub: npub, port: 5900)
                     let fd = try StreamHop.open(offer)
                     host = "127.0.0.1"
                     let fwd = try StreamHop.forward(fd)
                     port = fwd.port
-                    await self?.setStreamForward(fwd)
+                    await self?.setStreamForward(fwd, ticket)
                 }
-                await self?.open(host: host, port: port)
+                await self?.open(host: host, port: port, ticket)
             } catch {
-                await self?.closeForward()
-                await self?.set(.failed(error.localizedDescription))
+                await self?.dialFailed(error, ticket)
             }
         }
     }
 
-    private func setForward(_ p: UInt16) { forwardPort = p }
-    private func setStreamForward(_ f: StreamHop.Forward) { streamForward = f }
-    private func setRouteCheck(_ c: @escaping () throws -> Void) { routeCheck = c }
+    // A cancelled dial's late results are dropped, and anything it opened is closed.
+    private func dialing(_ how: String, _ t: UInt64) { if dial.admits(t) { set(.dialing(how)) } }
+    private func setForward(_ p: UInt16, _ t: UInt64) {
+        if dial.admits(t) { forwardPort = p } else { Mesh.unforward(p) }
+    }
+    private func setStreamForward(_ f: StreamHop.Forward, _ t: UInt64) {
+        if dial.admits(t) { streamForward = f } else { f.cancel() }
+    }
+    private func setRouteCheck(_ c: @escaping () throws -> Void, _ t: UInt64) { if dial.admits(t) { routeCheck = c } }
+    private func dialFailed(_ error: Error, _ t: UInt64) {
+        guard dial.admits(t) else { return }
+        closeForward()
+        set(.failed(error.localizedDescription))
+    }
 
     /// Audit S3 at the moments anything typed could leave: a FIPS Node session
     /// with no check on record is refused, never waved through (Tron L1).
@@ -137,7 +150,8 @@ final class Session: NSObject, ObservableObject {
         streamForward = nil
     }
 
-    private func open(host: String, port: UInt16) {
+    private func open(host: String, port: UInt16, _ t: UInt64) {
+        guard dial.admits(t) else { return }   // Cancel tapped while dialing
         let settings = VNCConnection.Settings(isDebugLoggingEnabled: false,
                                               hostname: host,
                                               port: port,
@@ -155,6 +169,12 @@ final class Session: NSObject, ObservableObject {
     }
 
     func disconnect() {
+        let dialing = connection == nil && isBusy
+        dial.cancel()
+        if dialing {
+            password = ""
+            set(.idle)
+        }
         connection?.disconnect()
         closeForward()
         routeCheck = nil
