@@ -1,4 +1,4 @@
-# FIPS VNC (MVP, private)
+# FIPS VNC
 
 Screen share with a Mac by its FIPS npub, straight over the FIPS mesh. No
 system VPN on the client: the app runs its own FIPS node in-process and a
@@ -6,14 +6,14 @@ small userspace TCP stack (smoltcp) that turns `<npub>:5900` into a loopback
 port. The VNC side is RoyalVNCKit (MIT), which speaks macOS Screen Sharing's
 Apple Remote Desktop login.
 
-Plan and decisions: `~/.buzz/RESEARCH/FIPS_VNC_PLAN_2026_12_12.md`.
-
 ## Layout
 
 - `core/`: Rust crate `fipsvnc` (lib + C ABI `include/fipsvnc.h`).
-  Depends by path on fipsnode in `../../fips-apple-tal-vncdep` (a detached
-  fips-apple worktree at d724cc6, engine PIN 39093adc; run
-  `rust/engine/fetch.sh` there first). `build_apple.sh` makes
+  Depends by path on `fipsnode` from
+  [fips-apple](https://github.com/btcforplebs/fips-apple), checked out next
+  to this repo as `../../fips-apple-tal-vncdep` (see `core/Cargo.toml`; run
+  `rust/engine/fetch.sh` there first). It was built and tested against an
+  earlier fips-apple commit than the public one (engine PIN 39093adc). `build_apple.sh` makes
   `core/build/FipsVNCCore.xcframework` (macOS, iOS, iOS sim arm64).
   - `fips-vnc-host <key-file> <allowed-npub>...`: test rig. Serves
     127.0.0.1:5900 (or `FIPSVNC_TO`) on the mesh at :5900, to the allowed
