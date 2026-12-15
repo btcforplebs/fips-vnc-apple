@@ -4,12 +4,23 @@ import SwiftUI
 struct MacsView: View {
     @EnvironmentObject var macs: SavedMacs
     @EnvironmentObject var session: Session
+    /// iPhone and iPad go through FIPS Node's stream hop by default (the node on
+    /// this device opens the link to the Mac; no route through the kernel).
+    #if os(iOS)
+    @AppStorage("useFipsNode") private var useFipsNode = true
+    #else
     @AppStorage("useFipsNode") private var useFipsNode = false
+    #endif
     @State private var fipsNodeOn: Bool?
     @State private var editing: SavedMac?
     @State private var connecting: SavedMac?
     @State private var copied = false
     private let npub = Mesh.npub
+    #if os(iOS)
+    static let viaFipsNodeNote = "Through FIPS Node on this device: its node opens the link to the Mac. The Mac must trust this device's FIPS Node npub."
+    #else
+    static let viaFipsNodeNote = "Through FIPS Node's VPN on this device, to the Mac's fd address. The Mac must trust this device's FIPS Node npub."
+    #endif
 
     var body: some View {
         ScrollView {
@@ -40,7 +51,7 @@ struct MacsView: View {
                     }
                     .tint(Theme.cyan)
                     Quiet(useFipsNode
-                          ? "Through FIPS Node's VPN on this device, to the Mac's fd address. The Mac must trust this device's FIPS Node npub."
+                          ? Self.viaFipsNodeNote
                           : "Through this app's own FIPS node. No VPN needed. The Mac must let this app's npub in (below).")
                     HStack(spacing: 6) {
                         Circle().fill(fipsNodeOn == true ? Theme.green : Theme.textSecondary).frame(width: 8, height: 8)

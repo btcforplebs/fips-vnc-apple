@@ -37,6 +37,7 @@ targets:
         # libfipsvnc's simulator slice is arm64 only.
         EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
         PRODUCT_NAME: FIPS VNC
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
@@ -63,6 +64,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: media.loge.fipsvnc.mac
         PRODUCT_NAME: FIPS VNC
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: YES
         # App Sandbox + hardened runtime: needed for a Mac upload, and the app
         # gets only network and Bluetooth, not the user's files.
