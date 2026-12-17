@@ -9,22 +9,22 @@ protocol FrameSink: AnyObject {
     func cursorDidUpdate(_ cursor: VNCCursor)
 }
 
-/// One screen-sharing session: a route to the Mac's port 5900 (this app's
-/// own node, or FIPS Node's tunnel) and a RoyalVNCKit connection over it.
+/// One screen-sharing session: a route to the Mac's port 5900 through FIPS
+/// Node on this device (the app has no node of its own) and a RoyalVNCKit
+/// connection over it.
 @MainActor
 final class Session: NSObject, ObservableObject {
     enum Phase: Equatable {
         case idle, starting, dialing(String), asking(String), connected(String), failed(String), closed
     }
     enum Route: String {
-        case ownNode
         /// FIPS Node's tunnel, dialed through the kernel (the Mac): RouteGuard.
         case fipsNode
         /// FIPS Node's bridge `stream` (iPhone, iPad): never the kernel's routing.
         case fipsNodeStream
 
-        /// "Use FIPS Node" on this platform.
-        static var viaFipsNode: Route {
+        /// The FIPS Node route on this platform.
+        static var platform: Route {
             #if os(iOS)
             .fipsNodeStream
             #else
@@ -42,8 +42,6 @@ final class Session: NSObject, ObservableObject {
     private var username = ""
     private var password = ""
     private(set) var connection: VNCConnection?
-    /// The own-node route's loopback forward, closed when the session ends.
-    private var forwardPort: UInt16?
     /// The FIPS Node stream route's loopback port, closed the same way (Tron M1).
     private var streamForward: StreamHop.Forward?
     /// FIPS Node route only: re-run before the login leaves (audit S3).
@@ -65,7 +63,7 @@ final class Session: NSObject, ObservableObject {
         onPhase?(p)
     }
 
-    func connect(name: String, npub: String, user: String, password: String, route: Route) {
+    func connect(name: String, npub: String, user: String, password: String, route: Route = .platform) {
         guard !isBusy, connection == nil else { return }
         macName = name
         username = user
@@ -79,17 +77,8 @@ final class Session: NSObject, ObservableObject {
                 let host: String
                 let port: UInt16
                 switch route {
-                case .ownNode:
-                    try Mesh.start()
-                    try Mesh.waitForPeer()
-                    await self?.dialing("over this device's FIPS node", ticket)
-                    host = "127.0.0.1"
-                    port = try Mesh.forward(npub: npub)
-                    await self?.setForward(port, ticket)
                 case .fipsNode:
-                    guard let own = FipsNodeRoute.ownAddress() else {
-                        throw Mesh.Failure(message: "FIPS Node isn't on. Turn it on, or switch off \"Use FIPS Node\".")
-                    }
+                    guard let own = FipsNodeRoute.ownAddress() else { throw FipsNodeRoute.Failure.notOn }
                     await self?.dialing("through FIPS Node", ticket)
                     host = try FipsNodeRoute.prepare(npub: npub)
                     port = 5900
@@ -114,9 +103,6 @@ final class Session: NSObject, ObservableObject {
 
     // A cancelled dial's late results are dropped, and anything it opened is closed.
     private func dialing(_ how: String, _ t: UInt64) { if dial.admits(t) { set(.dialing(how)) } }
-    private func setForward(_ p: UInt16, _ t: UInt64) {
-        if dial.admits(t) { forwardPort = p } else { Mesh.unforward(p) }
-    }
     private func setStreamForward(_ f: StreamHop.Forward, _ t: UInt64) {
         if dial.admits(t) { streamForward = f } else { f.cancel() }
     }
@@ -144,8 +130,6 @@ final class Session: NSObject, ObservableObject {
     }
 
     private func closeForward() {
-        if let p = forwardPort { Mesh.unforward(p) }
-        forwardPort = nil
         streamForward?.cancel()
         streamForward = nil
     }
@@ -261,7 +245,7 @@ extension Session.Phase {
     var line: String {
         switch self {
         case .idle: ""
-        case .starting: "Starting this device's FIPS node…"
+        case .starting: "Checking FIPS Node…"
         case .dialing(let how): "Dialing the Mac \(how)…"
         case .asking(let k): "The Mac asked for its \(k)."
         case .connected(let s): "Connected, \(s)"

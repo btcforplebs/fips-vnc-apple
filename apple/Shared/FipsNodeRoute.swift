@@ -1,9 +1,18 @@
 import Foundation
 import Darwin
 
-/// The other route: through FIPS Node's own tunnel (its VPN), straight to the
-/// Mac's fd address. Needs FIPS Node installed and on, on this device.
+/// The Mac's route: through FIPS Node's own tunnel (its VPN), straight to the
+/// Mac's fd address. FIPS VNC has no node of its own, so it needs FIPS Node
+/// installed and on, on this device (iPhone and iPad use `StreamHop`).
 enum FipsNodeRoute {
+    struct Failure: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+
+        /// What the user sees when FIPS Node doesn't answer.
+        static let notOn = Failure(message: StreamHop.notOn)
+    }
+
     /// FIPS Node's bridge (docs/BRIDGE_CONTRACT.md): UDP 127.0.0.1:4240,
     /// `{"v":1,"op":"status"}`. No answer in about a second = not running.
     static func isRunning(timeout: TimeInterval = 1) -> Bool { ownAddress(timeout: timeout) != nil }
@@ -46,8 +55,8 @@ enum FipsNodeRoute {
     /// the far key (a node two hops away is otherwise "no route"), then hand
     /// back the fd address to dial.
     static func prepare(npub: String) throws -> String {
-        let n = Mesh.clean(npub)
-        guard let addr = Mesh.address(of: n) else { throw Mesh.Failure(message: "That isn't a valid npub.") }
+        let n = MeshName.clean(npub)
+        guard let addr = MeshName.address(of: n) else { throw Failure(message: "That isn't a valid npub.") }
         var hints = addrinfo(ai_flags: 0, ai_family: AF_INET6, ai_socktype: SOCK_STREAM, ai_protocol: 0,
                              ai_addrlen: 0, ai_canonname: nil, ai_addr: nil, ai_next: nil)
         var res: UnsafeMutablePointer<addrinfo>?
