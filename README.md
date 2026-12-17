@@ -18,7 +18,8 @@ Sharing's Apple Remote Desktop login.
   tunnel before the login leaves (`FipsNodeRoute.swift`).
 
 The far Mac must trust this device's **FIPS Node** npub (FIPS Node shows it
-on Home). The npub checksum and its `fd…` address are worked out in Swift
+on Home). Upgrading from an older build: the app's own npub is no longer
+used, so remove the old "FIPS VNC" trust from the far Mac's FIPS Node. The npub checksum and its `fd…` address are worked out in Swift
 (`MeshName.swift`, the same rule as fips-core), so the app links no FIPS
 engine at all.
 
