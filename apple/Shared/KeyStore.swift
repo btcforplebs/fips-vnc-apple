@@ -1,26 +1,16 @@
 import Foundation
 import Security
 
-/// Secrets in the Keychain: the node's mesh key (never a Nostr account key)
-/// and, when the user asks, a Mac's login password.
-/// Debug runs may set FIPSVNC_KEY to a file path and never touch the Keychain.
+/// Secrets in the Keychain: a Mac's login password, when the user asks.
+/// The app holds no mesh key: FIPS Node on this device is the node.
 enum KeyStore {
     static let service = "media.loge.fipsvnc"
-    static let meshAccount = "mesh-nsec"
 
-    /// What a Keychain read found. Only `.missing` may lead to a new key:
-    /// a locked, denied or broken read must never replace the node's identity.
+    /// What a Keychain read found.
     enum Lookup: Equatable {
         case found(String)
         case missing
         case failed(OSStatus)
-    }
-
-    struct Failure: LocalizedError {
-        let status: OSStatus
-        var errorDescription: String? {
-            "Can't read this device's FIPS key from the Keychain (\(status)). Unlock the device or allow access, then try again."
-        }
     }
 
     /// Queries go to the data-protection Keychain (on macOS too: no legacy
@@ -93,39 +83,6 @@ enum KeyStore {
                                    kSecAttrService as String: service,
                                    kSecAttrAccount as String: account]
         _ = withFallback { legacy in SecItemDelete(query(base, legacy: legacy)) }
-    }
-
-    /// The node's mesh key: FIPSVNC_KEY's file in tests, else the Keychain.
-    /// A new key is made only when there is none; any other Keychain error
-    /// throws, so a denied or locked read never changes this device's npub.
-    static func meshKey(generate: () -> String) throws -> String {
-        #if DEBUG
-        if let path = ProcessInfo.processInfo.environment["FIPSVNC_KEY"] {
-            let url = URL(fileURLWithPath: path)
-            if let k = try? String(contentsOf: url, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines), !k.isEmpty {
-                return k
-            }
-            let k = generate()
-            try? k.write(to: url, atomically: true, encoding: .utf8)
-            return k
-        }
-        #endif
-        return try resolveMeshKey(lookup: lookup(meshAccount), generate: generate,
-                                  store: { write($0, account: meshAccount) })
-    }
-
-    /// meshKey's rule, without the Keychain (tested).
-    static func resolveMeshKey(lookup: Lookup, generate: () -> String, store: (String) -> Bool) throws -> String {
-        switch lookup {
-        case .found(let k) where !k.isEmpty:
-            return k
-        case .found, .missing:
-            let k = generate()
-            guard !k.isEmpty, store(k) else { throw Failure(status: errSecIO) }
-            return k
-        case .failed(let st):
-            throw Failure(status: st)
-        }
     }
 
     static let passwordService = "media.loge.fipsvnc.mac-login"

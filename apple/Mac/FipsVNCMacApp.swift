@@ -18,12 +18,10 @@ struct FipsVNCMacMain {
 
 #if DEBUG
 
-/// Headless check: dial the npub with RoyalVNCKit and print each phase.
-/// FIPSVNC_KEY picks the key file; FIPSVNC_USER/FIPSVNC_PASS log in;
-/// FIPSVNC_ROUTE=fipsNode takes FIPS Node's tunnel.
+/// Headless check: dial the npub through FIPS Node's tunnel with RoyalVNCKit
+/// and print each phase. FIPSVNC_USER/FIPSVNC_PASS log in.
 enum Probe {
     static func run(npub: String) {
-        print("this device \(Mesh.npub)")
         let env = ProcessInfo.processInfo.environment
         MainActor.assumeIsolated {
             let s = Session()
@@ -36,7 +34,7 @@ enum Probe {
                 }
             }
             s.connect(name: "probe", npub: npub, user: env["FIPSVNC_USER"] ?? "", password: env["FIPSVNC_PASS"] ?? "",
-                      route: env["FIPSVNC_ROUTE"] == "fipsNode" ? .fipsNode : .ownNode)
+                      route: .fipsNode)
             objc_setAssociatedObject(NSApplication.shared, "s", s, .OBJC_ASSOCIATION_RETAIN)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 90) { print("timeout"); exit(1) }

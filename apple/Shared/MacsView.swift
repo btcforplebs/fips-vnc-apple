@@ -1,15 +1,19 @@
 import SwiftUI
 
-/// Home: the user's Macs, the route switch, and this device's npub.
+/// Home: the user's Macs and FIPS Node on this device (the only route: the
+/// app has no node of its own).
 struct MacsView: View {
     @EnvironmentObject var macs: SavedMacs
     @EnvironmentObject var session: Session
-    @AppStorage("useFipsNode") private var useFipsNode = false
+    @Environment(\.scenePhase) private var scenePhase
     @State private var fipsNodeOn: Bool?
     @State private var editing: SavedMac?
     @State private var connecting: SavedMac?
-    @State private var copied = false
-    private let npub = Mesh.npub
+    #if os(iOS)
+    static let routeNote = "FIPS Node on this device opens the link to the Mac. The Mac must trust this device's FIPS Node npub (FIPS Node shows it on Home)."
+    #else
+    static let routeNote = "Through FIPS Node's VPN on this device, to the Mac's fd address. The Mac must trust this device's FIPS Node npub (FIPS Node shows it on Home)."
+    #endif
 
     var body: some View {
         ScrollView {
@@ -34,66 +38,39 @@ struct MacsView: View {
                     .macPlainButton()
                 }
 
-                Panel("Route") {
-                    Toggle(isOn: $useFipsNode) {
-                        Text("Use FIPS Node").foregroundStyle(Theme.textPrimary)
-                    }
-                    .tint(Theme.cyan)
-                    Quiet(useFipsNode
-                          ? "Through FIPS Node's VPN on this device, to the Mac's fd address. The Mac must trust this device's FIPS Node npub."
-                          : "Through this app's own FIPS node. No VPN needed. The Mac must let this app's npub in (below).")
+                Panel("FIPS Node") {
                     HStack(spacing: 6) {
-                        Circle().fill(fipsNodeOn == true ? Theme.green : Theme.textSecondary).frame(width: 8, height: 8)
-                        Text(fipsNodeOn == nil ? "Checking FIPS Node…" : fipsNodeOn! ? "FIPS Node is on here" : "FIPS Node isn't running here")
-                            .font(.footnote).foregroundStyle(Theme.textSecondary)
+                        Circle().fill(fipsNodeOn == true ? Theme.green : fipsNodeOn == false ? Theme.amber : Theme.textSecondary)
+                            .frame(width: 8, height: 8)
+                        Text(fipsNodeOn == nil ? "Checking FIPS Node…" : fipsNodeOn! ? "FIPS Node is on here" : "Install/turn on FIPS Node")
+                            .font(.footnote.weight(fipsNodeOn == false ? .semibold : .regular))
+                            .foregroundStyle(fipsNodeOn == false ? Theme.amber : Theme.textSecondary)
                     }
-                }
-
-                Panel("This device") {
-                    if npub.isEmpty {
-                        Quiet("Can't read this device's FIPS key from the Keychain. Unlock the device, then reopen the app.")
-                    }
-                    Text(shortNpub(npub)).font(.callout.monospaced()).foregroundStyle(Theme.textPrimary)
-                        .textSelection(.enabled)
-                    HStack(spacing: 10) {
-                        Button(copied ? "Copied" : "Copy npub") { copy(npub) }
+                    .accessibilityElement(children: .combine)
+                    Quiet(fipsNodeOn == false ? StreamHop.notOn : Self.routeNote)
+                    if fipsNodeOn == false {
+                        Button("Check again") { Task { await checkFipsNode() } }
                             .foregroundStyle(Theme.cyan).macPlainButton()
-                        if let link = trustLink {
-                            ShareLink(item: link) { Text("Send \"let me in\" link").foregroundStyle(Theme.cyan) }
-                                .macPlainButton()
-                        }
                     }
-                    Quiet("Open the link on the Mac and tap Allow in FIPS Node there. Nothing is added without that tap.")
                 }
             }
             .padding(.horizontal, 12).padding(.bottom, 24)
             .frame(maxWidth: 560).frame(maxWidth: .infinity)
         }
         .background(Theme.page.ignoresSafeArea())
-        .task { fipsNodeOn = await Task.detached { FipsNodeRoute.isRunning() }.value }
+        .task { await checkFipsNode() }
+        .onChange(of: scenePhase) { _, p in if p == .active { Task { await checkFipsNode() } } }
         .sheet(item: $editing) { mac in EditMacSheet(mac: mac).environmentObject(macs) }
         .sheet(item: $connecting) { mac in
-            ConnectSheet(mac: mac, route: useFipsNode ? .viaFipsNode : .ownNode)
-                .environmentObject(macs).environmentObject(session)
+            ConnectSheet(mac: mac).environmentObject(macs).environmentObject(session)
         }
     }
 
-    private var trustLink: URL? {
-        var c = URLComponents()
-        c.scheme = "fipsnode"
-        c.host = "trust"
-        c.queryItems = [.init(name: "npub", value: npub), .init(name: "name", value: "FIPS VNC"), .init(name: "from", value: "FIPS VNC")]
-        return c.url
-    }
-
-    private func copy(_ s: String) {
-        #if os(iOS)
-        UIPasteboard.general.string = s
-        #else
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(s, forType: .string)
-        #endif
-        copied = true
+    /// A hint only: any local app can answer on the bridge port, so the
+    /// route itself is still checked at connect time (RouteGuard / StreamHop).
+    private func checkFipsNode() async {
+        fipsNodeOn = nil
+        fipsNodeOn = await Task.detached { FipsNodeRoute.isRunning() }.value
     }
 }
 
@@ -155,7 +132,7 @@ struct EditMacSheet: View {
                 }
             }
             PrimaryButton(title: isNew ? "Add" : "Save", disabled: problem != nil) {
-                mac.npub = Mesh.clean(mac.npub)
+                mac.npub = MeshName.clean(mac.npub)
                 if mac.name.trimmingCharacters(in: .whitespaces).isEmpty { mac.name = "Mac" }
                 macs.save(mac)
                 dismiss()
@@ -180,7 +157,6 @@ struct ConnectSheet: View {
     @EnvironmentObject var session: Session
     @Environment(\.dismiss) private var dismiss
     let mac: SavedMac
-    let route: Session.Route
     @State private var user = ""
     @State private var password = ""
     @State private var remember = false
@@ -191,7 +167,7 @@ struct ConnectSheet: View {
                 Image(systemName: "desktopcomputer").font(.title2).foregroundStyle(Theme.cyan)
                 VStack(alignment: .leading) {
                     Text(mac.name).font(.title2.weight(.semibold)).foregroundStyle(Theme.textPrimary)
-                    Text(route != .ownNode ? "Through FIPS Node" : "Through this app's FIPS node")
+                    Text("Through FIPS Node")
                         .font(.footnote).foregroundStyle(Theme.textSecondary)
                 }
             }
@@ -246,6 +222,6 @@ struct ConnectSheet: View {
             m.remembers = false
         }
         macs.save(m)
-        session.connect(name: mac.name, npub: mac.npub, user: user, password: password, route: route)
+        session.connect(name: mac.name, npub: mac.npub, user: user, password: password)
     }
 }

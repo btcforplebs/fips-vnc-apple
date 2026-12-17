@@ -26,24 +26,18 @@ targets:
         # A dynamic framework: without embedding, the app dies at launch
         # outside Xcode's build folder (dyld: RoyalVNCKit not loaded).
         embed: true
-      - framework: ../core/build/FipsVNCCore.xcframework
-        embed: false
-      - sdk: CoreBluetooth.framework
-      - sdk: SystemConfiguration.framework
       - sdk: Security.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: media.loge.fipsvnc.ios
-        # libfipsvnc's simulator slice is arm64 only.
-        EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
         PRODUCT_NAME: FIPS VNC
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
-        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "FIPS VNC reaches FIPS Node on this device and mesh peers on your network."
-        INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription: "FIPS can link to nearby devices over Bluetooth."
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "FIPS VNC reaches FIPS Node on this device."
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
   FipsVNC-Mac:
     type: application
@@ -54,30 +48,27 @@ targets:
         # A dynamic framework: without embedding, the app dies at launch
         # outside Xcode's build folder (dyld: RoyalVNCKit not loaded).
         embed: true
-      - framework: ../core/build/FipsVNCCore.xcframework
-        embed: false
-      - sdk: CoreBluetooth.framework
-      - sdk: SystemConfiguration.framework
       - sdk: Security.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: media.loge.fipsvnc.mac
         PRODUCT_NAME: FIPS VNC
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: YES
         # App Sandbox + hardened runtime: needed for a Mac upload, and the app
-        # gets only network and Bluetooth, not the user's files.
+        # gets only outgoing network, not the user's files.
         ENABLE_HARDENED_RUNTIME: YES
         CODE_SIGN_ENTITLEMENTS: Mac/FipsVNC-Mac.entitlements
-        INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription: "FIPS can link to nearby devices over Bluetooth."
   FipsVNCTests:
     type: bundle.unit-test
     platform: macOS
     # Pure rules only (no app host, no Keychain).
     sources:
       - Tests
-      - path: Shared/KeyStore.swift
+      - path: Shared/MeshName.swift
       - path: Shared/RouteGuard.swift
       - path: Shared/StreamHop.swift
+      - path: Shared/DialGate.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: media.loge.fipsvnc.tests

@@ -38,10 +38,10 @@ final class SavedMacs: ObservableObject {
 
     /// The problem with a typed npub, or nil when it's usable.
     static func problem(npub: String) -> String? {
-        let n = Mesh.clean(npub)
+        let n = MeshName.clean(npub)
         if n.isEmpty { return "Paste the Mac's npub." }
         if !n.hasPrefix("npub1") { return "That should start with npub1." }
-        if Mesh.address(of: n) == nil { return "That npub has a typo (its checksum doesn't match)." }
+        if MeshName.address(of: n) == nil { return "That npub has a typo (its checksum doesn't match)." }
         return nil
     }
 }

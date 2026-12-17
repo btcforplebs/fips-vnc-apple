@@ -13,7 +13,7 @@ import Darwin
 ///
 /// RoyalVNCKit dials a host and port itself (it has no way to take our
 /// socket), so the checked socket is spliced to a one-shot loopback port of
-/// ours, the same shape as the own-node route's forward.
+/// ours.
 enum StreamHop {
     struct Offer: Equatable {
         let local: UInt16
@@ -48,6 +48,9 @@ enum StreamHop {
         return Offer(local: local, token: token, proof: proof)
     }
 
+    /// No bridge answer: FIPS Node isn't installed, or isn't on.
+    static let notOn = "FIPS VNC connects through FIPS Node. Install FIPS Node on this device and turn it on, then try again."
+
     static func isToken(_ s: String) -> Bool {
         s.utf8.count == 32 && s.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
@@ -68,10 +71,10 @@ enum StreamHop {
         let ok = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 }
         }
-        guard ok, send(fd, req, req.count, 0) == req.count else { throw Refused(message: "FIPS Node isn't on.") }
+        guard ok, send(fd, req, req.count, 0) == req.count else { throw Refused(message: notOn) }
         var buf = [UInt8](repeating: 0, count: 2048)
         let got = recv(fd, &buf, buf.count, 0)
-        guard got > 0 else { throw Refused(message: "FIPS Node isn't on. Turn it on, or switch off \"Use FIPS Node\".") }
+        guard got > 0 else { throw Refused(message: notOn) }
         return try parseOffer(Data(buf[..<got]), npub: n, port: port)
     }
 
