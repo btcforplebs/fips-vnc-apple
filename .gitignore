@@ -6,3 +6,5 @@ Package.resolved
 build/
 apple/FipsVNC.xcodeproj/
 apple/DerivedData/
+apple/Vendor/
+__pycache__/

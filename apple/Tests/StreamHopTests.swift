@@ -17,12 +17,38 @@ final class StreamHopTests: XCTestCase {
     func testMismatchedOrBrokenOffersAreRefused() {
         let good: [String: Any] = ["v": 1, "op": "stream", "ok": "stream", "npub": npub, "port": 5900, "local": 41234, "token": tok, "proof": prf]
         for (k, v) in [("npub", "npub1other" as Any), ("port", 22), ("local", 0), ("local", 70000), ("token", "short"),
-                       ("proof", String(repeating: "Z", count: 32)), ("op", "listen")] {
+                       ("proof", String(repeating: "Z", count: 32)), ("op", "listen"), ("v", 2), ("ok", "status")] {
             var o = good; o[k] = v
             XCTAssertThrowsError(try StreamHop.parseOffer(reply(o), npub: npub, port: 5900), "\(k)=\(v)")
         }
         XCTAssertThrowsError(try StreamHop.parseOffer(reply(["v": 1, "op": "stream", "error": "not_connected"]), npub: npub, port: 5900))
         XCTAssertThrowsError(try StreamHop.parseOffer(Data("junk".utf8), npub: npub, port: 5900))
+    }
+
+    /// docs/BRIDGE_CONTRACT.md, `stream`: v1, these keys and no others.
+    func testRequestIsTheContractsV1Stream() throws {
+        let d = StreamHop.request(npub: npub, port: 5900)
+        XCTAssertLessThanOrEqual(d.count, 512)
+        let o = try XCTUnwrap(JSONSerialization.jsonObject(with: d) as? NSDictionary)
+        XCTAssertEqual(o, ["v": 1, "op": "stream", "npub": npub, "port": 5900, "app": "FIPS VNC"])
+    }
+
+    /// Every error the contract lists, and which setup step it proves.
+    func testContractErrors() {
+        let want: [(String, SetupStep?, Bool)] = [("not_connected", .fipsNodeHere, true), ("refused", nil, true), ("invalid_name", nil, false),
+                                                  ("invalid_input", nil, false), ("no_service", nil, false), ("unsupported", .fipsNodeHere, false)]
+        for (code, step, retry) in want {
+            XCTAssertThrowsError(try StreamHop.parseOffer(reply(["v": 1, "op": "stream", "error": code]), npub: npub, port: 5900)) {
+                XCTAssertEqual(($0 as? Trouble)?.step, step, code)
+                XCTAssertEqual(($0 as? Trouble)?.retry, retry, code)
+            }
+        }
+    }
+
+    func testABadNpubNeverReachesTheBridge() {
+        XCTAssertThrowsError(try StreamHop.ask(npub: npub + #"","port":22,"x":""#, port: 5900, bridge: 1)) {
+            XCTAssertNotEqual($0 as? Trouble, StreamHop.notOn)
+        }
     }
 
     /// A fake node port: expects the token line, answers `answer`, then echoes.

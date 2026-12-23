@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import RoyalVNCKit
 
 /// Where framebuffer changes go: the platform's screen view.
@@ -11,11 +12,21 @@ protocol FrameSink: AnyObject {
 
 /// One screen-sharing session: a route to the Mac's port 5900 through FIPS
 /// Node on this device (the app has no node of its own) and a RoyalVNCKit
-/// connection over it.
+/// connection over it. A session that was up and drops is dialed again a few
+/// times (`Reconnect`), each time over a new, freshly checked route.
 @MainActor
 final class Session: NSObject, ObservableObject {
     enum Phase: Equatable {
-        case idle, starting, dialing(String), asking(String), connected(String), failed(String), closed
+        case idle, starting, dialing, asking(String), connected(String)
+        /// Never got a picture.
+        case failed(Trouble)
+        /// Was up; waiting for (or making) try `n` of `of`.
+        case reconnecting(n: Int, of: Int)
+        /// Was up; the Mac is there again and wants its login typed.
+        case needsPassword(String)
+        /// Was up; no more tries by itself.
+        case lost(Trouble)
+        case closed
     }
     enum Route: String {
         /// FIPS Node's tunnel, dialed through the kernel (the Mac): RouteGuard.
@@ -33,61 +44,139 @@ final class Session: NSObject, ObservableObject {
         }
     }
 
+    /// What tests swap for stand-ins.
+    struct Rig {
+        var bridge = StreamHop.bridgePort
+        /// Multiplies the waits between tries.
+        var pace = 1.0
+        /// The longest a dial may take, up to the picture or a login prompt.
+        var dialLimit: TimeInterval = 40
+        /// How long a probed Mac has to answer. Longer than a slow full screen
+        /// already on its way.
+        var probeLimit: TimeInterval = 15
+        /// A saved password. Read each time it's needed, never held.
+        var saved: (String) -> String? = { KeyStore.read($0, service: KeyStore.passwordService) }
+        var copyPaste: () -> Bool = { CopyPaste.isOn }
+        var clipboard: TextClipboard?
+    }
+
     @Published private(set) var phase: Phase = .idle
+    /// The last picture. Kept while reconnecting, so the user stays on it.
     @Published private(set) var framebuffer: VNCFramebuffer?
     @Published private(set) var macName = ""
+    /// One line about the last copy or paste.
+    @Published var notice: String?
     weak var sink: FrameSink?
     var onPhase: ((Phase) -> Void)?
 
-    private var username = ""
+    private struct Target {
+        let npub: String, user: String, route: Route
+    }
+    private var target: Target?
+    private let rig: Rig
+    private let clipboard: TextClipboard
+
+    /// Typed for the dial in flight only; gone once handed over or the dial ends.
     private var password = ""
     private(set) var connection: VNCConnection?
     /// The FIPS Node stream route's loopback port, closed the same way (Tron M1).
     private var streamForward: StreamHop.Forward?
     /// FIPS Node route only: re-run before the login leaves (audit S3).
     private var routeCheck: (() throws -> Void)?
-    /// The route this session dialed; FIPS Node's needs `routeCheck` (Tron L1).
-    private var route: Route?
     /// The dial in flight; Cancel retires it before it can log in.
     private var dial = DialGate()
 
+    private var tries = Reconnect()
+    private var upSince: Date?
+    /// This attempt handed over a login and has no picture yet.
+    private var loginSent = false
+    /// The Mac refused the saved password: ask instead of sending it again.
+    private var savedRefused = false
+    /// The Mac's open login prompt, waiting for the user.
+    private var prompt: (requiresUser: Bool, answer: ((any VNCCredential)?) -> Void)?
+    /// False while the app is in the background, where iOS stops it.
+    private var active = true
+    /// A try came due in the background; it runs when the app is back.
+    private var parked = false
+    private var probing: UInt64?
+    private var probes: UInt64 = 0
+    private var pathMonitor: NWPathMonitor?
+    private var lastPath: [String]?
+
+    init(rig: Rig = Rig()) {
+        self.rig = rig
+        clipboard = rig.clipboard ?? SystemClipboard()
+    }
+
+    override convenience init() { self.init(rig: Rig()) }
+
     var isBusy: Bool {
         switch phase {
-        case .starting, .dialing, .asking: true
+        case .starting, .dialing, .asking, .reconnecting, .needsPassword: true
         default: false
         }
     }
+
+    var isConnected: Bool { if case .connected = phase { true } else { false } }
 
     private func set(_ p: Phase) {
         phase = p
         onPhase?(p)
     }
 
+    // MARK: Dialing
+
     func connect(name: String, npub: String, user: String, password: String, route: Route = .platform) {
         guard !isBusy, connection == nil else { return }
         macName = name
-        username = user
+        framebuffer = nil
+        notice = nil
+        target = Target(npub: npub, user: user, route: route)
+        tries = Reconnect()
+        savedRefused = false
+        start(password: password)
+    }
+
+    /// The user asks for another round after the tries ran out.
+    func reconnect() {
+        guard case .lost = phase, target != nil else { return }
+        tries = Reconnect()
+        redial()
+    }
+
+    /// Dial again, with the saved password if there is one. Without one the
+    /// Mac's own prompt asks the user; nothing typed is kept for this.
+    private func redial() {
+        guard let target else { return }
+        start(password: savedRefused ? "" : rig.saved(target.npub) ?? "")
+    }
+
+    private func start(password: String) {
+        guard let target else { return }
         self.password = password
-        set(.starting)
-        self.route = route
         routeCheck = nil
+        loginSent = false
+        upSince = nil
+        if framebuffer == nil { set(.starting) } else { set(.reconnecting(n: max(tries.used, 1), of: Reconnect.limit)) }
         let ticket = dial.begin()
+        let bridge = rig.bridge
+        watch(ticket)
         Task.detached { [weak self] in
             do {
                 let host: String
                 let port: UInt16
-                switch route {
+                switch target.route {
                 case .fipsNode:
-                    guard let own = FipsNodeRoute.ownAddress() else { throw FipsNodeRoute.Failure.notOn }
-                    await self?.dialing("through FIPS Node", ticket)
-                    host = try FipsNodeRoute.prepare(npub: npub)
+                    guard case .on(_, let own) = FipsNodeRoute.state(bridge: bridge) else { throw StreamHop.notOn }
+                    await self?.dialing(ticket)
+                    host = try FipsNodeRoute.prepare(npub: target.npub)
                     port = 5900
                     let check = { try RouteGuard.check(to: host, own: own) }
                     try check()
                     await self?.setRouteCheck(check, ticket)
                 case .fipsNodeStream:
-                    await self?.dialing("through FIPS Node", ticket)
-                    let offer = try StreamHop.ask(npub: npub, port: 5900)
+                    await self?.dialing(ticket)
+                    let offer = try StreamHop.ask(npub: target.npub, port: 5900, bridge: bridge)
                     let fd = try StreamHop.open(offer)
                     host = "127.0.0.1"
                     let fwd = try StreamHop.forward(fd)
@@ -101,37 +190,48 @@ final class Session: NSObject, ObservableObject {
         }
     }
 
+    /// Give up on a dial that hangs. A login prompt the user is typing into
+    /// doesn't count.
+    private func watch(_ t: UInt64) {
+        Task { [weak self, limit = rig.dialLimit] in
+            try? await Task.sleep(for: .seconds(limit))
+            guard let self, self.dial.admits(t), !self.isConnected, self.prompt == nil else { return }
+            self.drop(self.loginSent ? Trouble.from(VNCError.ConnectionError.closed, loginSent: true) : .tooSlow)
+        }
+    }
+
     // A cancelled dial's late results are dropped, and anything it opened is closed.
-    private func dialing(_ how: String, _ t: UInt64) { if dial.admits(t) { set(.dialing(how)) } }
+    private func dialing(_ t: UInt64) { if dial.admits(t), framebuffer == nil { set(.dialing) } }
     private func setStreamForward(_ f: StreamHop.Forward, _ t: UInt64) {
-        if dial.admits(t) { streamForward = f } else { f.cancel() }
+        guard dial.admits(t) else { return f.cancel() }
+        streamForward = f
+        f.onFarEnd { [weak self, weak f] in
+            Task { @MainActor in
+                // Only at the prompt; otherwise RoyalVNCKit reads to the end and says why.
+                guard let self, let f, f === self.streamForward, self.prompt != nil else { return }
+                self.drop(.lost)
+            }
+        }
     }
     private func setRouteCheck(_ c: @escaping () throws -> Void, _ t: UInt64) { if dial.admits(t) { routeCheck = c } }
     private func dialFailed(_ error: Error, _ t: UInt64) {
         guard dial.admits(t) else { return }
-        closeForward()
-        set(.failed(error.localizedDescription))
+        drop(Trouble.from(error, loginSent: false))
     }
 
-    /// Audit S3 at the moments anything typed could leave: a FIPS Node session
-    /// with no check on record is refused, never waved through (Tron L1).
+    /// Audit S3 at the moments anything typed could leave: a session with no
+    /// check on record is refused, never waved through (Tron L1). A stream
+    /// must be this attempt's own, proven and still open.
     private func checkRoute() throws {
-        guard route == .fipsNode else { return }
-        guard let c = routeCheck else { throw RouteGuard.Refusal.noRoute }
-        try c()
-    }
-
-    /// Stop a session whose route failed the check, keeping the reason on screen.
-    private func refuse(_ error: Error, _ connection: VNCConnection) {
-        password = ""
-        framebuffer = nil
-        set(.failed(error.localizedDescription))
-        connection.disconnect()
-    }
-
-    private func closeForward() {
-        streamForward?.cancel()
-        streamForward = nil
+        switch target?.route {
+        case .fipsNode:
+            guard let c = routeCheck else { throw RouteGuard.Refusal.noRoute }
+            try c()
+        case .fipsNodeStream:
+            guard streamForward?.isOpen == true else { throw Trouble.lost }
+        case nil:
+            throw RouteGuard.Refusal.noRoute
+        }
     }
 
     private func open(host: String, port: UInt16, _ t: UInt64) {
@@ -143,41 +243,178 @@ final class Session: NSObject, ObservableObject {
                                               isScalingEnabled: true,
                                               useDisplayLink: false,
                                               inputMode: .forwardKeyboardShortcutsIfNotInUseLocally,
+                                              // The library would send every copy by itself, at
+                                              // connect too. The app does copy and paste (CopyPaste).
                                               isClipboardRedirectionEnabled: false,
                                               colorDepth: .depth24Bit,
                                               frameEncodings: .default)
         let c = VNCConnection(settings: settings)
         c.delegate = self
+        c.serverCutTextHandler = { [weak self, weak c] text in
+            Task { @MainActor in
+                guard let self, let c, c === self.connection else { return }
+                self.macCopied(text)
+            }
+        }
         connection = c
         c.connect()
     }
 
+    // MARK: Ending
+
+    /// The user is done: Cancel, Disconnect or Close. Wins over everything in
+    /// flight; nothing dials again.
     func disconnect() {
-        let dialing = connection == nil && isBusy
+        guard target != nil else { return }
+        let wasUp = framebuffer != nil
+        tearDown()
+        target = nil
+        framebuffer = nil
+        notice = nil
+        set(wasUp ? .closed : .idle)
+    }
+
+    /// Close everything this attempt opened. Late events from it are ignored:
+    /// its ticket and its connection are no longer the current ones.
+    private func tearDown() {
         dial.cancel()
-        if dialing {
-            password = ""
-            set(.idle)
-        }
-        connection?.disconnect()
-        closeForward()
+        password = ""
+        parked = false
+        probing = nil
+        let p = prompt, c = connection
+        prompt = nil
+        connection = nil
+        p?.answer(nil)
+        c?.disconnect()
+        streamForward?.cancel()
+        streamForward = nil
         routeCheck = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
+    }
+
+    /// The attempt or the session ended by itself.
+    private func drop(_ trouble: Trouble) {
+        let wasPrompting = prompt != nil
+        let wasUp = framebuffer != nil
+        if let upSince { tries.dropped(after: Date().timeIntervalSince(upSince)) }
+        upSince = nil
+        loginSent = false
+        tearDown()
+        if trouble.loginRefused { savedRefused = true }
+        guard wasUp else { return set(.failed(trouble)) }
+        // The Mac hung up on an unanswered prompt: nobody is typing.
+        guard trouble.retry, !wasPrompting else { return set(.lost(trouble)) }
+        guard active else {   // iOS cut it in the background: not a try
+            parked = true
+            _ = dial.begin()
+            return set(.reconnecting(n: max(tries.used, 1), of: Reconnect.limit))
+        }
+        guard let wait = tries.next() else { return set(.lost(trouble)) }
+        set(.reconnecting(n: tries.used, of: Reconnect.limit))
+        let ticket = dial.begin()
+        Task { [weak self, pace = rig.pace] in
+            try? await Task.sleep(for: .seconds(wait * pace))
+            guard let self, self.dial.admits(ticket) else { return }   // cancelled
+            if self.active { self.redial() } else { self.parked = true }
+        }
+    }
+
+    // MARK: Phone lock and network changes
+
+    /// The app went to or came back from the background (phone lock too).
+    func setActive(_ on: Bool) {
+        guard on != active else { return }
+        active = on
+        guard on else { return }
+        if parked {
+            parked = false
+            redial()
+        } else {
+            probe()
+        }
+    }
+
+    /// Is the Mac still there? After a lock or a network change a dead line can
+    /// look open for a long time, so ask for one pixel and wait.
+    func probe() {
+        guard isConnected, probing == nil, let c = connection else { return }
+        probes &+= 1
+        let id = probes
+        probing = id
+        c.requestLivenessUpdate()
+        Task { [weak self, limit = rig.probeLimit] in
+            try? await Task.sleep(for: .seconds(limit))
+            guard let self, self.probing == id, self.connection === c else { return }
+            self.probing = nil
+            // Back in the background: iOS may have held the answer.
+            if self.active { self.drop(.lost) }
+        }
+    }
+
+    private func watchPath() {
+        let m = NWPathMonitor()
+        lastPath = nil
+        m.pathUpdateHandler = { [weak self, weak m] path in
+            let now = ["\(path.status)"] + path.availableInterfaces.map(\.name)
+            Task { @MainActor in
+                guard let self, let m, m === self.pathMonitor else { return }
+                // The first report is the network the session came up on.
+                if let last = self.lastPath, last != now { self.probe() }
+                self.lastPath = now
+            }
+        }
+        pathMonitor = m
+        m.start(queue: DispatchQueue(label: "fipsvnc.path"))
+    }
+
+    // MARK: Login
+
+    /// The user typed the password a reconnect needs.
+    func submit(password: String) {
+        guard let p = prompt, !password.isEmpty else { return }
+        // The prompt may have been open a while: the route is checked again now.
+        do { try checkRoute() } catch { return drop(Trouble.from(error, loginSent: false)) }
+        prompt = nil
+        set(.asking("login"))
+        hand(password, requiresUser: p.requiresUser, to: p.answer)
+        watch(dial.renew())
+    }
+
+    private func hand(_ password: String, requiresUser: Bool, to answer: ((any VNCCredential)?) -> Void) {
+        loginSent = true
+        answer(requiresUser ? VNCUsernamePasswordCredential(username: target?.user ?? "", password: password)
+                            : VNCPasswordCredential(password: password))
+    }
+
+    // MARK: Copy and paste
+
+    private func macCopied(_ text: String) {
+        guard isConnected, let t = CopyPaste.incoming(text, on: rig.copyPaste()) else { return }
+        clipboard.text = t
+        notice = "Copied from the Mac."
+    }
+
+    /// Send this device's clipboard to the Mac, once, because the user asked.
+    func sendClipboard() {
+        guard isConnected, rig.copyPaste(), let c = connection else { return }
+        switch CopyPaste.outgoing(clipboard.text) {
+        case .refused(let why): notice = why
+        case .text(let t): notice = c.sendClipboardText(t) ? "Sent to the Mac's clipboard. Paste there with ⌘V." : "Not sent."
+        }
     }
 }
 
 extension Session: VNCConnectionDelegate {
+    // Events come on the library's queues. One from an earlier connection must
+    // never touch this one (Tron L1), so each checks it's still the current one.
+
     nonisolated func connection(_ connection: VNCConnection, stateDidChange connectionState: VNCConnection.ConnectionState) {
         let status = connectionState.status
-        let why = connectionState.error.map { $0.localizedDescription }
+        let error = connectionState.error
         Task { @MainActor in
-            // A late event from an earlier connection must not clear this one's state (Tron L1).
             guard status == .disconnected, connection === self.connection else { return }
-            self.framebuffer = nil
-            self.connection = nil
-            self.closeForward()
-            self.routeCheck = nil
-            if case .failed = self.phase { return }   // keep a route-check refusal on screen
-            self.set(why.map { .failed($0) } ?? .closed)
+            self.drop(Trouble.from(error, loginSent: self.loginSent))
         }
     }
 
@@ -191,40 +428,49 @@ extension Session: VNCConnectionDelegate {
         @unknown default: kind = "login"
         }
         Task { @MainActor in
+            guard connection === self.connection else { return completion(nil) }
             // Audit S3: the route may have changed since the dial; check again
             // at the moment the login would leave this device.
             do { try self.checkRoute() } catch {
                 completion(nil)
-                self.refuse(error, connection)
-                return
+                return self.drop(Trouble.from(error, loginSent: false))
             }
-            self.set(.asking(kind))
-            if self.password.isEmpty {
-                completion(nil)
-            } else if authenticationType.requiresUsername {
-                completion(VNCUsernamePasswordCredential(username: self.username, password: self.password))
-            } else {
-                completion(VNCPasswordCredential(password: self.password))
-            }
+            let password = self.password
             self.password = ""
+            if !password.isEmpty {
+                if self.framebuffer == nil { self.set(.asking(kind)) }
+                self.hand(password, requiresUser: authenticationType.requiresUsername, to: completion)
+            } else if self.framebuffer != nil {
+                self.prompt = (authenticationType.requiresUsername, completion)
+                self.set(.needsPassword(kind))
+                // It may have ended just before the prompt was up.
+                if self.target?.route == .fipsNodeStream, self.streamForward?.isOpen != true { self.drop(.lost) }
+            } else {
+                completion(nil)
+            }
         }
     }
 
     nonisolated func connection(_ connection: VNCConnection, didCreateFramebuffer framebuffer: VNCFramebuffer) {
         Task { @MainActor in
+            guard connection === self.connection else { return }
             // A no-login server never asks for credentials; check before keys
             // and clicks can flow (Tron L2).
             do { try self.checkRoute() } catch {
-                self.refuse(error, connection)
-                return
+                return self.drop(Trouble.from(error, loginSent: self.loginSent))
             }
+            self.password = ""
+            self.loginSent = false
+            self.upSince = Date()
             self.framebuffer = framebuffer
             self.set(.connected("\(Int(framebuffer.size.width))×\(Int(framebuffer.size.height))"))
+            self.watchPath()
         }
     }
 
     nonisolated func connection(_ connection: VNCConnection, didResizeFramebuffer framebuffer: VNCFramebuffer) {
         Task { @MainActor in
+            guard connection === self.connection else { return }
             self.framebuffer = framebuffer
             self.sink?.framebufferDidResize(framebuffer)
         }
@@ -232,11 +478,18 @@ extension Session: VNCConnectionDelegate {
 
     nonisolated func connection(_ connection: VNCConnection, didUpdateFramebuffer framebuffer: VNCFramebuffer,
                                 x: UInt16, y: UInt16, width: UInt16, height: UInt16) {
-        Task { @MainActor in self.sink?.framebufferDidUpdate(framebuffer, x: x, y: y, width: width, height: height) }
+        Task { @MainActor in
+            guard connection === self.connection else { return }
+            self.probing = nil   // the Mac is there
+            self.sink?.framebufferDidUpdate(framebuffer, x: x, y: y, width: width, height: height)
+        }
     }
 
     nonisolated func connection(_ connection: VNCConnection, didUpdateCursor cursor: VNCCursor) {
-        Task { @MainActor in self.sink?.cursorDidUpdate(cursor) }
+        Task { @MainActor in
+            guard connection === self.connection else { return }
+            self.sink?.cursorDidUpdate(cursor)
+        }
     }
 }
 
@@ -246,10 +499,12 @@ extension Session.Phase {
         switch self {
         case .idle: ""
         case .starting: "Checking FIPS Node…"
-        case .dialing(let how): "Dialing the Mac \(how)…"
+        case .dialing: "Dialing the Mac through FIPS Node…"
         case .asking(let k): "The Mac asked for its \(k)."
         case .connected(let s): "Connected, \(s)"
-        case .failed(let m): m
+        case .failed(let t), .lost(let t): t.message
+        case .reconnecting(let n, let of): "Reconnecting (try \(n) of \(of))…"
+        case .needsPassword(let k): "The Mac is back and asks for its \(k)."
         case .closed: "Disconnected."
         }
     }

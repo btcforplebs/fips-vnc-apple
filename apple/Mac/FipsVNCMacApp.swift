@@ -28,7 +28,7 @@ enum Probe {
             s.onPhase = { p in
                 print("phase \(p)")
                 switch p {
-                case .failed, .closed: exit(0)
+                case .failed, .lost, .closed: exit(0)
                 case .connected: DispatchQueue.main.asyncAfter(deadline: .now() + 2) { exit(0) }
                 default: break
                 }
@@ -47,16 +47,24 @@ enum Probe {
 struct FipsVNCMacApp: App {
     @StateObject private var macs = SavedMacs()
     @StateObject private var session = Session()
+    @AppStorage(CopyPaste.settingKey) private var copyPaste = false
     var body: some Scene {
         WindowGroup("FIPS VNC") {
             Group {
-                if let fb = session.framebuffer, let c = session.connection {
+                if session.isConnected, let fb = session.framebuffer, let c = session.connection {
                     MacScreen(framebuffer: fb, connection: c, session: session)
+                        .id(ObjectIdentifier(c))   // a reconnect brings a new one
                         .frame(minWidth: 640, minHeight: 400)
                         .toolbar {
-                            ToolbarItem { Text(session.macName).foregroundStyle(.secondary) }
+                            ToolbarItem { Text(session.notice ?? session.macName).foregroundStyle(.secondary) }
+                            if copyPaste {
+                                ToolbarItem { Button("Send copied text") { session.sendClipboard() } }
+                            }
                             ToolbarItem { Button("Disconnect") { session.disconnect() } }
                         }
+                } else if session.framebuffer != nil {
+                    ReconnectCard().frame(minWidth: 640, maxWidth: .infinity, minHeight: 400, maxHeight: .infinity)
+                        .background(Theme.page)
                 } else {
                     MacsView().frame(minWidth: 480, minHeight: 560)
                 }
