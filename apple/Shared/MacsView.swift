@@ -8,7 +8,7 @@ struct MacsView: View {
     @Environment(\.scenePhase) private var scenePhase
     /// nil while asking.
     @State private var node: FipsNodeRoute.State?
-    /// The FIPS Node key the user compared.
+    /// The FIPS Node key the user pasted.
     @State private var pinned: String?
     @State private var licences = false
     @AppStorage(CopyPaste.settingKey) private var copyPaste = false
@@ -55,7 +55,7 @@ struct MacsView: View {
                             Text(NodeProof.changed.message).font(.footnote).foregroundStyle(Theme.amber).fixedSize(horizontal: false, vertical: true)
                         }
                         HStack {
-                            Quiet("The npub you compared: \(NodeCheck.short(pinned))")
+                            Quiet("The npub you pasted: \(NodeCheck.short(pinned))")
                             Spacer(minLength: 8)
                             Button("Forget") { NodePin.forget(); readPin() }
                                 .font(.footnote.weight(.semibold)).foregroundStyle(Theme.cyan).macPlainButton().frame(minHeight: 32)
@@ -65,7 +65,7 @@ struct MacsView: View {
                 }
 
                 Panel("Set up a Mac") {
-                    SetupSteps(failed: nodeOff ? .fipsNodeHere : nil, npub: node?.npub)
+                    SetupSteps(failed: nodeOff ? .fipsNodeHere : nil, npub: pinned)
                 }
 
                 Panel("Copy and paste") {
@@ -198,7 +198,8 @@ struct ConnectSheet: View {
     @State private var user = ""
     @State private var password = ""
     @State private var remember = false
-    @State private var nodeNpub: String?
+    /// The FIPS Node key the user pasted.
+    @State private var pinned: String?
 
     var body: some View {
         ScrollView { VStack(alignment: .leading, spacing: 14) {
@@ -221,8 +222,8 @@ struct ConnectSheet: View {
                 Toggle(isOn: $remember) { Text("Remember on this device").foregroundStyle(Theme.textPrimary) }.tint(Theme.cyan)
                 Quiet("Kept in this device's Keychain only. Without it, a reconnect asks you again.")
             }
-            if case .confirmNode(let npub) = session.phase {
-                NodeCheck(npub: npub)
+            if case .confirmNode = session.phase {
+                NodeCheck()
             } else if session.phase != .idle {
                 HStack(spacing: 8) {
                     if session.isBusy { ProgressView().controlSize(.small) }
@@ -231,7 +232,7 @@ struct ConnectSheet: View {
                 .accessibilityElement(children: .combine)
             }
             if case .failed(let t) = session.phase {
-                Panel("Check these") { SetupSteps(failed: t.step, npub: nodeNpub) }
+                Panel("Check these") { SetupSteps(failed: t.step, npub: pinned) }
             }
             PrimaryButton(title: session.isBusy ? "Connecting…" : "Connect", disabled: session.isBusy) { go() }
             Button("Cancel") { session.disconnect(); dismiss() }.foregroundStyle(Theme.textSecondary).macPlainButton()
@@ -242,15 +243,15 @@ struct ConnectSheet: View {
         .presentationDetents([.large])
         .onAppear {
             user = mac.user
+            if case .found(let n) = NodePin.read() { pinned = n }
             if mac.remembers, let p = KeyStore.read(mac.npub, service: KeyStore.passwordService) {
                 password = p
                 remember = true
             }
         }
-        .task { nodeNpub = await Task.detached { FipsNodeRoute.state().npub }.value }
         .onDisappear {
             password = ""
-            // Nobody is left to compare the npub.
+            // Nobody is left to paste the npub.
             if case .confirmNode = session.phase { session.disconnect() }
         }
         .onChange(of: session.framebuffer != nil) { _, connected in if connected { dismiss() } }

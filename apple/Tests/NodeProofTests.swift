@@ -33,6 +33,31 @@ final class NodeProofTests: XCTestCase {
         XCTAssertThrowsError(try NodeProof.check(reply(["error": "node_stopped"]), to: question)) { XCTAssertEqual($0 as? Trouble, NodeProof.stopped) }
     }
 
+    /// Every character counts; only what's around it doesn't.
+    func testAPastedNpubMustBeTheSame() {
+        for t in [node, " \t\(node)\n", "\r\n\(node) "] { XCTAssertEqual(NodeProof.pasted(t, is: node), .same, t) }
+        XCTAssertEqual(NodeProof.pasted(app, is: node), .different)
+        // Same start and same end, as FIPS Node's Home shortens it.
+        let short = "\(node.prefix(10))…\(node.suffix(6))"
+        var close = Array(node); close.swapAt(30, 31)
+        for t in [nil, "", " \n", "hunter2", short, String(close), node.uppercased(), "nostr:\(node)", "\(node).fips", "\(node)\n\(node)",
+                  String(node.dropLast()), node.replacingOccurrences(of: "8fh4", with: "8f h4")] {
+            guard case .notAnNpub = NodeProof.pasted(t, is: node) else { XCTFail("took \(t ?? "nil")"); continue }
+        }
+    }
+
+    /// Build 2's key, approved by eye, is as good as none.
+    func testAKeyComparedByEyeIsComparedAgain() {
+        var kept = ["npub": node]   // as build 2 left it
+        let items = NodePin.Items(read: { kept[$0].map { .found($0) } ?? .missing }, write: { kept[$1] = $0; return true }, delete: { kept[$0] = nil })
+        XCTAssertEqual(NodePin.read(items), .missing)
+        XCTAssertTrue(NodePin.save(node, items))
+        XCTAssertEqual(NodePin.read(items), .found(node))
+        XCTAssertEqual(kept.count, 1, "the old one is gone")
+        NodePin.forget(items)
+        XCTAssertEqual(NodePin.read(items), .missing)
+    }
+
     func testEveryQuestionIsFreshAndInTheContractsForm() throws {
         let a = NodeProof.Question.fresh(), b = NodeProof.Question.fresh()
         XCTAssertNotEqual(a.nc, b.nc)

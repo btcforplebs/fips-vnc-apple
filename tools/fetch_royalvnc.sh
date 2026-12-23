@@ -2,7 +2,8 @@
 # Fetch RoyalVNCKit (MIT) at the pinned revision into apple/Vendor/royalvnc and
 # apply tools/royalvnc.patch. Run before xcodegen. The patch: clipboard calls
 # the app controls, a capped far clipboard, a locked send queue, a liveness
-# request, and exact versions for the library's own packages.
+# request, exact versions for the library's own packages, and checks on what the
+# far side sends that hold in Release too.
 set -euo pipefail
 REV=090b96eddeee183e9fec293c5cd881d302a4349d
 TOOLS=$(cd "$(dirname "$0")" && pwd)

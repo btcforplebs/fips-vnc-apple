@@ -45,6 +45,10 @@ final class RulesTests: XCTestCase {
         XCTAssertFalse(ours.loginRefused)
         XCTAssertTrue(t(VNCError.connection(.closed)).retry)
         XCTAssertFalse(t(VNCError.connection(.closed), sent: true).retry, "a Mac may just hang up on a bad login")
+        func handshake(_ e: VNCError) -> VNCError.ConnectionError { .closedDuringHandshake(handshakingPhase: "Receive Server Init", underlyingError: e) }
+        XCTAssertEqual(t(handshake(.protocol(.invalidData)), sent: true), .unreadable, "not a bad login")
+        XCTAssertEqual(t(handshake(.protocol(.noData))), .lost)
+        XCTAssertFalse(Trouble.unreadable.retry, "a Mac that makes no sense isn't dialed again by itself")
         XCTAssertFalse(t(RouteGuard.Refusal.offMesh("fe80::1")).retry)
         XCTAssertTrue(t(RouteGuard.Refusal.noRoute).retry)
     }

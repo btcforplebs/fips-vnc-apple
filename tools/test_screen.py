@@ -12,6 +12,8 @@ turns every one down. --ask-mac-login wants a Mac login instead (Apple Remote
 Desktop, type 30) with a prime so short that every key starts with zero bytes,
 and logs what it decrypts: made-up logins only. --copy TEXT puts text on the viewer's clipboard after the
 first picture; text the viewer sends is logged.
+--size WxH claims another screen size; --then HEX sends those bytes after the
+first picture: what a hostile Mac could do.
 
 On a stock upstream FIPS node (fips0 TUN), serve the mesh the upstream way:
 bind the fixed port on [::] and let the app itself decide who may stay.
@@ -82,6 +84,8 @@ ap.add_argument("--ask-password", action="store_true")
 ap.add_argument("--ask-mac-login", action="store_true")
 ap.add_argument("--refuse-login", action="store_true")
 ap.add_argument("--copy", metavar="TEXT")
+ap.add_argument("--size", metavar="WxH")
+ap.add_argument("--then", metavar="HEX")
 args = ap.parse_args()
 if args.address_of:
     print(fips_address(args.address_of))
@@ -197,7 +201,8 @@ class Client(threading.Thread):
             c.sendall(struct.pack(">I", 0))   # OK
             self.rx(1)                        # ClientInit
             name = b"Test screen (FIPS rig)"
-            c.sendall(struct.pack(">HHBBBBHHHBBB3x", W, H, *self.fmt) + struct.pack(">I", len(name)) + name)
+            w, h = map(int, args.size.split("x")) if args.size else (W, H)
+            c.sendall(struct.pack(">HHBBBBHHHBBB3x", w, h, *self.fmt) + struct.pack(">I", len(name)) + name)
             while True:
                 t = self.rx(1)[0]
                 if t == 0:
@@ -219,6 +224,8 @@ class Client(threading.Thread):
                         continue
                     self.dirty = False
                     c.sendall(struct.pack(">BxH", 0, 1) + struct.pack(">HHHHi", 0, 0, W, H, 0) + self.pixels())
+                    if args.then:
+                        c.sendall(bytes.fromhex(args.then))
                     if args.copy is not None and not self.copied:
                         self.copied = True
                         t = unicodedata.normalize("NFC", args.copy).encode("latin-1")

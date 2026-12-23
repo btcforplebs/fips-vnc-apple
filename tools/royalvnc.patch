@@ -14,6 +14,52 @@ index 6e61884..fcabb55 100644
      ],
  
      targets: [
+diff --git a/Sources/RoyalVNCKit/Compression/ZlibStream.swift b/Sources/RoyalVNCKit/Compression/ZlibStream.swift
+index 06b469c..4aa83cc 100644
+--- a/Sources/RoyalVNCKit/Compression/ZlibStream.swift
++++ b/Sources/RoyalVNCKit/Compression/ZlibStream.swift
+@@ -36,7 +36,10 @@ extension ZlibStream {
+ 		try stream.inflateReset()
+ 	}
+ 
+-    func decompressedData(compressedData: Data) throws -> Data {
++	/// FIPS VNC: `maximumLength` stops a small message from unpacking into all
++	/// the memory there is.
++    func decompressedData(compressedData: Data,
++						  maximumLength: Int) throws -> Data {
+ 		let stream = self.stream
+ 		let flush = ZlibFlush.noFlush
+ 
+@@ -87,6 +90,10 @@ extension ZlibStream {
+ 
+ 						let actualOut = bufferSize - availOut
+ 
++						guard decompressedData.count + Int(actualOut) <= maximumLength else {
++							throw ZlibStreamError.decompressedDataOverflow
++						}
++
+ 						if actualOut > 0 {
+ 							decompressedData.append(buffer,
+ 													count: .init(actualOut))
+diff --git a/Sources/RoyalVNCKit/Extensions/DataStream.swift b/Sources/RoyalVNCKit/Extensions/DataStream.swift
+index 3de1dc8..fd0eb03 100644
+--- a/Sources/RoyalVNCKit/Extensions/DataStream.swift
++++ b/Sources/RoyalVNCKit/Extensions/DataStream.swift
+@@ -21,11 +21,10 @@ extension DataStream: AnyStream {
+ 		let currentOffset = self.offset
+ 		let newOffset = currentOffset + length
+ 
+-		#if DEBUG
+-		guard newOffset <= dataLength else {
+-			throw VNCError.protocol(.noData)
++		// FIPS VNC: checked in Release too. The far side chose the length.
++		guard length >= 0, newOffset <= dataLength else {
++			throw VNCError.protocol(.invalidData)
+ 		}
+-		#endif
+ 
+ 		let subData = data.subdata(in: currentOffset..<newOffset)
+ 
 diff --git a/Sources/RoyalVNCKit/Extensions/Queue.swift b/Sources/RoyalVNCKit/Extensions/Queue.swift
 index 5cbe4c6..17f8742 100644
 --- a/Sources/RoyalVNCKit/Extensions/Queue.swift
@@ -60,6 +106,246 @@ index 5cbe4c6..17f8742 100644
 -		list.isEmpty
 -	}
  }
+diff --git a/Sources/RoyalVNCKit/Framebuffer/VNCFramebuffer.ColorMap.swift b/Sources/RoyalVNCKit/Framebuffer/VNCFramebuffer.ColorMap.swift
+index 02e677a..82bbed5 100644
+--- a/Sources/RoyalVNCKit/Framebuffer/VNCFramebuffer.ColorMap.swift
++++ b/Sources/RoyalVNCKit/Framebuffer/VNCFramebuffer.ColorMap.swift
+@@ -12,7 +12,8 @@ extension VNCFramebuffer {
+ 		init(entries: VNCProtocol.SetColourMapEntries) {
+ 			var colors = [LocalPixel]()
+             
+-			for idx in Int(entries.firstColour)..<entries.colors.count {
++			// FIPS VNC: the first colour can lie past the last one.
++			for idx in min(Int(entries.firstColour), entries.colors.count)..<entries.colors.count {
+ 				let entry = entries.colors[idx]
+ 				let localPixel = LocalPixel(red: entry.redUInt8,
+ 											green: entry.greenUInt8,
+diff --git a/Sources/RoyalVNCKit/Framebuffer/VNCFramebuffer.swift b/Sources/RoyalVNCKit/Framebuffer/VNCFramebuffer.swift
+index 0a918a6..b60d65e 100644
+--- a/Sources/RoyalVNCKit/Framebuffer/VNCFramebuffer.swift
++++ b/Sources/RoyalVNCKit/Framebuffer/VNCFramebuffer.swift
+@@ -122,6 +122,9 @@ public final class VNCFramebuffer: NSObjectOrAnyObject {
+ 
+ 	private var framebufferHasBeenUpdatedAtLeastOnce = false
+ 
++	/// FIPS VNC: more than three 6K displays, 256 MB. The far side picks the size.
++	static let maximumPixels = 1 << 26
++
+ 	init(logger: VNCLogger,
+ 		 size: VNCSize,
+ 		 screens: [VNCScreen],
+@@ -130,6 +133,10 @@ public final class VNCFramebuffer: NSObjectOrAnyObject {
+ 		let width = Int(size.width)
+ 		let height = Int(size.height)
+ 
++		guard width > 0, height > 0, width * height <= Self.maximumPixels else {
++			throw VNCError.protocol(.invalidData)
++		}
++
+ 		self.size = size
+ 
+ #if canImport(CoreGraphics)
+diff --git a/Sources/RoyalVNCKit/Network/NetworkConnection.swift b/Sources/RoyalVNCKit/Network/NetworkConnection.swift
+index 1c6a904..f6bdca0 100644
+--- a/Sources/RoyalVNCKit/Network/NetworkConnection.swift
++++ b/Sources/RoyalVNCKit/Network/NetworkConnection.swift
+@@ -188,6 +188,11 @@ extension NetworkConnectionReading {
+     func readString(encoding: String.Encoding) async throws -> String {
+         let length = try await readUInt32()
+ 
++        // FIPS VNC: names and reasons are short; the far side can say 4 GB.
++        guard length <= 1024 * 1024 else {
++            throw VNCError.protocol(.invalidData)
++        }
++
+         let stringValue = try await readString(encoding: encoding,
+                                                length: .init(length))
+ 
+@@ -238,7 +243,8 @@ extension NetworkConnectionReading {
+             return .init()
+         }
+         
+-        var data = Data(capacity: length)
++        // FIPS VNC: memory is taken as bytes arrive, not on the far side's word.
++        var data = Data(capacity: min(length, 1024 * 1024))
+         var remainingBytesToRead = length
+ 
+         while remainingBytesToRead > 0 {
+diff --git a/Sources/RoyalVNCKit/Protocol/Encodings/Frame/CoRREEncoding.swift b/Sources/RoyalVNCKit/Protocol/Encodings/Frame/CoRREEncoding.swift
+index 6d05f45..b18a876 100644
+--- a/Sources/RoyalVNCKit/Protocol/Encodings/Frame/CoRREEncoding.swift
++++ b/Sources/RoyalVNCKit/Protocol/Encodings/Frame/CoRREEncoding.swift
+@@ -33,8 +33,8 @@ extension VNCProtocol.CoRREEncoding {
+ 			let subRectangle = try await SubRectangle.receive(bytesPerPixel: bytesPerPixel,
+ 															  connection: connection)
+ 
+-			let subRegion = VNCRegion(x: rectangle.xPosition + .init(subRectangle.xPosition),
+-									  y: rectangle.yPosition + .init(subRectangle.yPosition),
++			let subRegion = VNCRegion(x: try rectangle.xPosition.adding(.init(subRectangle.xPosition)),
++									  y: try rectangle.yPosition.adding(.init(subRectangle.yPosition)),
+ 									  width: .init(subRectangle.width),
+ 									  height: .init(subRectangle.height))
+ 
+diff --git a/Sources/RoyalVNCKit/Protocol/Encodings/Frame/HextileEncoding.swift b/Sources/RoyalVNCKit/Protocol/Encodings/Frame/HextileEncoding.swift
+index 03cdf6d..dbb7651 100644
+--- a/Sources/RoyalVNCKit/Protocol/Encodings/Frame/HextileEncoding.swift
++++ b/Sources/RoyalVNCKit/Protocol/Encodings/Frame/HextileEncoding.swift
+@@ -29,8 +29,9 @@ extension VNCProtocol.HextileEncoding {
+ 		let rectangleX = rectangle.xPosition
+ 		let rectangleY = rectangle.yPosition
+ 
+-		let xTileCount = (rectangleWidth + Self.tileSize - 1) / Self.tileSize
+-		let yTileCount = (rectangleHeight + Self.tileSize - 1) / Self.tileSize
++		// FIPS VNC: in Int, where a width near 65535 has room to round up.
++		let xTileCount = UInt16((Int(rectangleWidth) + Int(Self.tileSize) - 1) / Int(Self.tileSize))
++		let yTileCount = UInt16((Int(rectangleHeight) + Int(Self.tileSize) - 1) / Int(Self.tileSize))
+ 
+ 		var lastBackgroundPixelData: Data?
+ 		var lastForegroundPixelData: Data?
+@@ -107,8 +108,8 @@ extension VNCProtocol.HextileEncoding {
+ 							let subrectWidth = (dimensions >> 4) + 1
+ 							let subrectHeight = (dimensions & 0x0f) + 1
+ 
+-							let subrectTopLeftX = tileTopLeftX + .init(subrectX)
+-							let subrectTopLeftY = tileTopLeftY + .init(subrectY)
++							let subrectTopLeftX = try tileTopLeftX.adding(.init(subrectX))
++							let subrectTopLeftY = try tileTopLeftY.adding(.init(subrectY))
+ 
+ 							let subrectRegion = VNCRegion(x: subrectTopLeftX,
+ 														  y: subrectTopLeftY,
+diff --git a/Sources/RoyalVNCKit/Protocol/Encodings/Frame/RREEncoding.swift b/Sources/RoyalVNCKit/Protocol/Encodings/Frame/RREEncoding.swift
+index 6ec831f..0ce663c 100644
+--- a/Sources/RoyalVNCKit/Protocol/Encodings/Frame/RREEncoding.swift
++++ b/Sources/RoyalVNCKit/Protocol/Encodings/Frame/RREEncoding.swift
+@@ -33,8 +33,8 @@ extension VNCProtocol.RREEncoding {
+ 			let subRectangle = try await SubRectangle.receive(bytesPerPixel: bytesPerPixel,
+ 															  connection: connection)
+ 
+-			let subRegion = VNCRegion(x: rectangle.xPosition + subRectangle.xPosition,
+-									  y: rectangle.yPosition + subRectangle.yPosition,
++			let subRegion = VNCRegion(x: try rectangle.xPosition.adding(subRectangle.xPosition),
++									  y: try rectangle.yPosition.adding(subRectangle.yPosition),
+ 									  width: subRectangle.width,
+ 									  height: subRectangle.height)
+ 
+diff --git a/Sources/RoyalVNCKit/Protocol/Encodings/Frame/ZRLEEncoding.swift b/Sources/RoyalVNCKit/Protocol/Encodings/Frame/ZRLEEncoding.swift
+index 04fdc39..b1a5063 100644
+--- a/Sources/RoyalVNCKit/Protocol/Encodings/Frame/ZRLEEncoding.swift
++++ b/Sources/RoyalVNCKit/Protocol/Encodings/Frame/ZRLEEncoding.swift
+@@ -63,10 +63,18 @@ extension VNCProtocol.ZRLEEncoding {
+ 			self.tileBuffer = .init(repeating: 0, count: bufferLength)
+ 		}
+ 
++		// FIPS VNC: the most a rectangle can need: 4 bytes a pixel (a run each), and
++		// a kind byte and up to 127 colours a tile.
++		let tilesAcross = (Int(rectangle.width) + Int(Self.tileSize) - 1) / Int(Self.tileSize)
++		let tilesDown = (Int(rectangle.height) + Int(Self.tileSize) - 1) / Int(Self.tileSize)
++		let maximumLength = Int(rectangle.width) * Int(rectangle.height) * 4 + tilesAcross * tilesDown * (1 + 127 * 3)
++
+ 		let compressedData = try await VNCProtocol.ZlibEncoding.retrieveCompressedData(connection: connection,
++																					   uncompressedLength: maximumLength,
+ 																					   logger: logger)
+ 
+-		let decompressedData = try zStream.decompressedData(compressedData: compressedData)
++		let decompressedData = try zStream.decompressedData(compressedData: compressedData,
++															maximumLength: maximumLength)
+ 
+ 		let stream = DataStream(data: decompressedData)
+ 
+@@ -141,10 +149,10 @@ extension VNCProtocol.ZRLEEncoding {
+ 					throw VNCError.protocol(.zrleInvalidSubencoding(subencoding: subencoding))
+ 				}
+ 
+-                tileX += tileSize
++                tileX += tileWidth // FIPS VNC: ends at the edge, never past 65535
+ 			}
+ 
+-            tileY += tileSize
++            tileY += tileHeight
+ 		}
+         
+         guard stream.offset == decompressedData.count else {
+@@ -232,6 +240,11 @@ private extension VNCProtocol.ZRLEEncoding {
+ 
+ 					let indexInPalette = (Int(encoded) >> shift) & mask
+ 
++					// FIPS VNC: 2 or 4 bits can name a colour the palette doesn't have.
++					guard indexInPalette < Int(paletteSize) else {
++						throw VNCError.protocol(.zrlePaletteIndexOverflow(paletteIndex: indexInPalette, paletteSize: paletteSize))
++					}
++
+ 					let sourceStartIndex = indexInPalette * 4
+ 
+ 					guard let target = tileBufferPtr.baseAddress?.advanced(by: offset).assumingMemoryBound(to: UInt8.self) else {
+diff --git a/Sources/RoyalVNCKit/Protocol/Encodings/Frame/ZlibEncoding.swift b/Sources/RoyalVNCKit/Protocol/Encodings/Frame/ZlibEncoding.swift
+index 6b280b8..59ac5dc 100644
+--- a/Sources/RoyalVNCKit/Protocol/Encodings/Frame/ZlibEncoding.swift
++++ b/Sources/RoyalVNCKit/Protocol/Encodings/Frame/ZlibEncoding.swift
+@@ -17,15 +17,16 @@ extension VNCProtocol.ZlibEncoding {
+                          framebuffer: VNCFramebuffer,
+                          connection: NetworkConnectionReading,
+                          logger: VNCLogger) async throws {
+-		let compressedData = try await Self.retrieveCompressedData(connection: connection,
+-																   logger: logger)
+-
+         let bytesPerPixel = framebuffer.sourceProperties.bytesPerPixel
+ 
+ 		let totalRAWBytes = rectangle.width <= 0 && rectangle.height <= 0
+ 			? UInt(0)
+ 			: UInt(Int(rectangle.width) * Int(rectangle.height) * bytesPerPixel)
+ 
++		let compressedData = try await Self.retrieveCompressedData(connection: connection,
++																   uncompressedLength: Int(totalRAWBytes),
++																   logger: logger)
++
+ 		var data: Data
+ 
+ 		do {
+@@ -57,9 +58,15 @@ extension VNCProtocol.ZlibEncoding {
+ 
+ extension VNCProtocol.ZlibEncoding {
+ 	static func retrieveCompressedData(connection: NetworkConnectionReading,
++									   uncompressedLength: Int,
+ 									   logger: VNCLogger) async throws -> Data {
+ 		let compressedBytesToRead = Int(try await connection.readUInt32())
+ 
++		// FIPS VNC: zlib adds a few bytes a block at worst, never this much.
++		guard compressedBytesToRead <= uncompressedLength * 2 + 64 * 1024 else {
++			throw VNCError.protocol(.invalidData)
++		}
++
+ 		guard compressedBytesToRead > 0 else {
+ 			logger.logDebug("Nothing to Zlib download, skipping")
+ 
+diff --git a/Sources/RoyalVNCKit/Protocol/Encodings/Pseudo/CursorEncoding.swift b/Sources/RoyalVNCKit/Protocol/Encodings/Pseudo/CursorEncoding.swift
+index 0199b77..e3269f5 100644
+--- a/Sources/RoyalVNCKit/Protocol/Encodings/Pseudo/CursorEncoding.swift
++++ b/Sources/RoyalVNCKit/Protocol/Encodings/Pseudo/CursorEncoding.swift
+@@ -32,6 +32,11 @@ extension VNCProtocol.CursorEncoding {
+ 			return
+ 		}
+ 
++		// FIPS VNC: a pointer, not a screen (which could ask for 17 GB).
++		guard width * height <= 1024 * 1024 else {
++			throw VNCError.protocol(.invalidData)
++		}
++
+         let maskLength = bytesPerRow * height
+         let totalLength = maskLength + pixelsLength
+ 
+diff --git a/Sources/RoyalVNCKit/Protocol/Messages/ServerToClient/FramebufferUpdate.swift b/Sources/RoyalVNCKit/Protocol/Messages/ServerToClient/FramebufferUpdate.swift
+index 408e3a4..73d6ffa 100644
+--- a/Sources/RoyalVNCKit/Protocol/Messages/ServerToClient/FramebufferUpdate.swift
++++ b/Sources/RoyalVNCKit/Protocol/Messages/ServerToClient/FramebufferUpdate.swift
+@@ -53,6 +53,8 @@ extension VNCProtocol.FramebufferUpdate {
+ 			if let frameEncoding = encoding as? VNCFrameEncoding {
+ 				logger.logDebug("Decoding frame rectangle \(idx + 1)/\(numberOfRectangles)")
+ 
++				try rectangle.checkSize()
++
+ 				try await frameEncoding.decodeRectangle(rectangle,
+ 														framebuffer: framebuffer,
+ 														connection: connection,
 diff --git a/Sources/RoyalVNCKit/Protocol/Messages/ServerToClient/ServerCutText.swift b/Sources/RoyalVNCKit/Protocol/Messages/ServerToClient/ServerCutText.swift
 index b7c27bb..2309afb 100644
 --- a/Sources/RoyalVNCKit/Protocol/Messages/ServerToClient/ServerCutText.swift
@@ -115,8 +401,40 @@ index b7c27bb..2309afb 100644
      }
  }
  
+diff --git a/Sources/RoyalVNCKit/Protocol/Rectangle.swift b/Sources/RoyalVNCKit/Protocol/Rectangle.swift
+index c272e2a..77ffc7b 100644
+--- a/Sources/RoyalVNCKit/Protocol/Rectangle.swift
++++ b/Sources/RoyalVNCKit/Protocol/Rectangle.swift
+@@ -37,4 +37,27 @@ extension VNCProtocol.Rectangle {
+ 		return .init(location: .init(x: xPosition, y: yPosition),
+ 					 size: .init(width: width, height: height))
+ 	}
++
++	/// FIPS VNC: no picture part ends past 65535 or is bigger than the biggest
++	/// screen, so decoders can add up its edges and hold its pixels.
++	func checkSize() throws {
++		guard Int(xPosition) + Int(width) <= Int(UInt16.max),
++			  Int(yPosition) + Int(height) <= Int(UInt16.max),
++			  Int(width) * Int(height) <= VNCFramebuffer.maximumPixels else {
++			throw VNCError.protocol(.invalidData)
++		}
++	}
++}
++
++extension UInt16 {
++	/// FIPS VNC: `self + other`, or an error where `+` would crash.
++	func adding(_ other: UInt16) throws -> UInt16 {
++		let (sum, overflow) = addingReportingOverflow(other)
++
++		guard !overflow else {
++			throw VNCError.protocol(.invalidData)
++		}
++
++		return sum
++	}
+ }
 diff --git a/Sources/RoyalVNCKit/Protocol/SecurityTypes/AppleRemoteDesktop/ARDDiffieHellmanKeyAgreement.swift b/Sources/RoyalVNCKit/Protocol/SecurityTypes/AppleRemoteDesktop/ARDDiffieHellmanKeyAgreement.swift
-index 6b74a58..43cfa20 100644
+index 6b74a58..c5ac06d 100644
 --- a/Sources/RoyalVNCKit/Protocol/SecurityTypes/AppleRemoteDesktop/ARDDiffieHellmanKeyAgreement.swift
 +++ b/Sources/RoyalVNCKit/Protocol/SecurityTypes/AppleRemoteDesktop/ARDDiffieHellmanKeyAgreement.swift
 @@ -13,14 +13,16 @@ extension VNCProtocol.ARDAuthentication {
@@ -160,7 +478,20 @@ index 6b74a58..43cfa20 100644
  		let bigPubKey = BigNum()
  
  		guard let bigPrime = BigNum(data: prime),
-@@ -66,6 +70,11 @@ private extension VNCProtocol.ARDAuthentication.DiffieHellmanKeyAgreement {
+@@ -57,6 +61,12 @@ private extension VNCProtocol.ARDAuthentication.DiffieHellmanKeyAgreement {
+ 			return nil
+ 		}
+ 
++		// FIPS VNC: the far side picks these. A prime of 0 crashes the random
++		// number below, 1 never ends the loop, and 65535 bytes take hours.
++		guard !bigPrime.isLessThan(4), keyLength <= 512 else {
++			return nil
++		}
++
+ 		// Generate DH private key
+ 		repeat {
+ 			let randSuccess = bigPrivKey.rand(range: bigPrime)
+@@ -66,6 +76,11 @@ private extension VNCProtocol.ARDAuthentication.DiffieHellmanKeyAgreement {
  			}
  		} while bigPrivKey.isZero
  
@@ -172,7 +503,7 @@ index 6b74a58..43cfa20 100644
  		let modSuccess = BigNum.modExp(y: bigPubKey,
  									   g: bigGenerator,
  									   x: bigPrivKey,
-@@ -75,14 +84,10 @@ private extension VNCProtocol.ARDAuthentication.DiffieHellmanKeyAgreement {
+@@ -75,14 +90,10 @@ private extension VNCProtocol.ARDAuthentication.DiffieHellmanKeyAgreement {
  			return nil
  		}
  
@@ -191,7 +522,7 @@ index 6b74a58..43cfa20 100644
  			return nil
  		}
  
-@@ -92,9 +97,17 @@ private extension VNCProtocol.ARDAuthentication.DiffieHellmanKeyAgreement {
+@@ -92,9 +103,17 @@ private extension VNCProtocol.ARDAuthentication.DiffieHellmanKeyAgreement {
  		return keyPair
  	}
  
@@ -210,7 +541,7 @@ index 6b74a58..43cfa20 100644
  		guard let bigPrime = BigNum(data: prime),
  			  let bigPrivKey = BigNum(data: privateKey),
  			  let bigPeerKey = BigNum(data: peerKey) else {
-@@ -112,10 +125,11 @@ private extension VNCProtocol.ARDAuthentication.DiffieHellmanKeyAgreement {
+@@ -112,10 +131,11 @@ private extension VNCProtocol.ARDAuthentication.DiffieHellmanKeyAgreement {
  			return nil
  		}
  
@@ -224,6 +555,18 @@ index 6b74a58..43cfa20 100644
 +		return padded(sharedKey, to: keyLength)
  	}
  }
+diff --git a/Sources/RoyalVNCKit/Protocol/SecurityTypes/UltraVNCMSLogonII/UltraVNCMSLogonIIDiffieHellmanKeyAgreement.swift b/Sources/RoyalVNCKit/Protocol/SecurityTypes/UltraVNCMSLogonII/UltraVNCMSLogonIIDiffieHellmanKeyAgreement.swift
+index b535079..4587840 100644
+--- a/Sources/RoyalVNCKit/Protocol/SecurityTypes/UltraVNCMSLogonII/UltraVNCMSLogonIIDiffieHellmanKeyAgreement.swift
++++ b/Sources/RoyalVNCKit/Protocol/SecurityTypes/UltraVNCMSLogonII/UltraVNCMSLogonIIDiffieHellmanKeyAgreement.swift
+@@ -49,6 +49,7 @@ private extension VNCProtocol.UltraVNCMSLogonIIAuthentication.DiffieHellmanKeyAg
+         }
+         
+         guard let modulusNum = BigNum(data: modulus),
++              !modulusNum.isLessThan(2), // FIPS VNC: a modulus of 0 crashes
+               modulusNum.isLessThan(maxNum) else {
+             return nil
+         }
 diff --git a/Sources/RoyalVNCKit/SDK/Connection/VNCConnection+API.swift b/Sources/RoyalVNCKit/SDK/Connection/VNCConnection+API.swift
 index c99c5a3..7869fcb 100644
 --- a/Sources/RoyalVNCKit/SDK/Connection/VNCConnection+API.swift
