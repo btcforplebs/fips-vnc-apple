@@ -30,9 +30,10 @@ final class SessionTests: XCTestCase {
     }
 
     final class FakeClipboard: TextClipboard {
-        var reads = 0, held: String?
+        var reads = 0, held: String?, refuses = false
+        var hasText: Bool { held != nil }
         var text: String? {
-            get { reads += 1; return held }
+            get { reads += 1; return refuses ? nil : held }
             set { held = newValue }
         }
     }
@@ -148,7 +149,7 @@ final class SessionTests: XCTestCase {
 
     func testTheFirstTimeTheUserPastesTheNpub() async throws {
         pin = .missing
-        clipboard.text = " \n\(Self.node)\r\n"
+        clipboard.text = "something else"
         try await rig(["--ask-password"], dialLimit: 2)
         session.connect(name: "Test", npub: Self.npub, user: "me", password: "typed", route: .fipsNodeStream)
         try await until("asked to compare") { self.session.phase == .confirmNode(Self.node) }
@@ -156,12 +157,11 @@ final class SessionTests: XCTestCase {
         XCTAssertTrue(isConfirming, "comparing has no time limit")
         XCTAssertEqual(streams, 0, "nothing is opened before the user compared")
         XCTAssertEqual(pin, .missing)
-        XCTAssertEqual(clipboard.reads, 0, "the clipboard is read only when the user taps Paste")
-        session.pasteNodeNpub()
-        XCTAssertEqual(clipboard.reads, 1)
+        session.pasteNodeNpub(" \n\(Self.node)\r\n")
         try await until("connected") { self.session.isConnected }
         XCTAssertEqual(pin, .found(Self.node))
         XCTAssertEqual(screen.count("login"), 1)
+        XCTAssertEqual(clipboard.reads, 0, "only what the Paste button hands over")
     }
 
     func testAnNpubThatDoesntMatchIsNotRemembered() async throws {
@@ -169,8 +169,7 @@ final class SessionTests: XCTestCase {
         try await rig(["--ask-password"])
         session.connect(name: "Test", npub: Self.npub, user: "me", password: "typed", route: .fipsNodeStream)
         try await until("asked to compare") { self.isConfirming }
-        clipboard.text = Self.npub
-        session.pasteNodeNpub()
+        session.pasteNodeNpub(Self.npub)
         XCTAssertEqual(session.phase, .failed(NodeProof.different))
         XCTAssertEqual(pin, .missing)
         try await Task.sleep(for: .seconds(1))
@@ -187,15 +186,13 @@ final class SessionTests: XCTestCase {
         try await until("asked to compare") { self.isConfirming }
         XCTAssertNil(session.pasteProblem)
         for t in [nil, "hunter2"] {
-            clipboard.text = t
-            session.pasteNodeNpub()
+            session.pasteNodeNpub(t)
             XCTAssertTrue(isConfirming)
             XCTAssertNotNil(session.pasteProblem)
         }
         XCTAssertEqual(pin, .missing)
         XCTAssertEqual(streams, 0)
-        clipboard.text = Self.node
-        session.pasteNodeNpub()
+        session.pasteNodeNpub(Self.node)
         try await until("connected") { self.session.isConnected }
     }
 
@@ -205,9 +202,7 @@ final class SessionTests: XCTestCase {
         session.connect(name: "Test", npub: Self.npub, user: "me", password: "typed", route: .fipsNodeStream)
         try await until("asked to compare") { self.isConfirming }
         session.disconnect()
-        clipboard.text = Self.node
-        session.pasteNodeNpub()
-        XCTAssertEqual(clipboard.reads, 0)
+        session.pasteNodeNpub(Self.node)
         try await Task.sleep(for: .seconds(1))
         XCTAssertEqual(session.phase, .idle)
         XCTAssertEqual(pin, .missing)
@@ -508,6 +503,11 @@ final class SessionTests: XCTestCase {
         clipboard.text = "hello é"
         try await Task.sleep(for: .seconds(1))
         XCTAssertEqual(screen.count("clipboard"), 0, "nothing leaves by itself")
+        clipboard.refuses = true
+        session.sendClipboard()
+        XCTAssertEqual(session.notice, "Paste wasn't allowed, so nothing was sent.")
+        XCTAssertEqual(screen.count("clipboard"), 0)
+        clipboard.refuses = false
         session.sendClipboard()
         try await until("the text on the Mac") { self.screen.count("clipboard") == 1 }
         XCTAssertTrue(screen.lines.contains(#"clipboard 'hello \xe9'"#))

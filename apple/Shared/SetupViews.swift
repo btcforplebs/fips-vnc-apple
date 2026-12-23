@@ -54,7 +54,13 @@ struct NodeCheck: View {
             if let why = session.pasteProblem {
                 Text(why).font(.footnote).foregroundStyle(Theme.amber).fixedSize(horizontal: false, vertical: true)
             }
-            PrimaryButton(title: "Paste") { session.pasteNodeNpub() }
+            // The system's own button: it hands over the text on a tap, with no
+            // question. An app's own read can be refused without a word. Grey
+            // while there's no text to paste.
+            PasteButton(payloadType: String.self) { texts in
+                Task { @MainActor in session.pasteNodeNpub(texts.first) }
+            }
+            .buttonBorderShape(.roundedRectangle(radius: 12)).controlSize(.large).tint(Theme.cyan)
         }
     }
 }

@@ -227,11 +227,11 @@ final class Session: NSObject, ObservableObject {
         }
     }
 
-    /// The user tapped Paste: compare the npub they copied in FIPS Node with the
-    /// one that answered. The only place this reads the clipboard.
-    func pasteNodeNpub() {
+    /// The user tapped the system's Paste button, which handed over this text:
+    /// compare the npub they copied in FIPS Node with the one that answered.
+    func pasteNodeNpub(_ text: String?) {
         guard case .confirmNode(let npub) = phase else { return }
-        switch NodeProof.pasted(clipboard.text, is: npub) {
+        switch NodeProof.pasted(text, is: npub) {
         case .same: break
         case .different: return drop(NodeProof.different)
         case .notAnNpub(let why): pasteProblem = why; return
@@ -480,7 +480,9 @@ final class Session: NSObject, ObservableObject {
     /// Send this device's clipboard to the Mac, once, because the user asked.
     func sendClipboard() {
         guard isConnected, rig.copyPaste(), let c = connection else { return }
-        switch CopyPaste.outgoing(clipboard.text) {
+        let text = clipboard.text
+        if text == nil, clipboard.hasText { return notice = "Paste wasn't allowed, so nothing was sent." }
+        switch CopyPaste.outgoing(text) {
         case .refused(let why): notice = why
         case .text(let t): notice = c.sendClipboardText(t) ? "Sent to the Mac's clipboard. Paste there with ⌘V." : "Not sent."
         }

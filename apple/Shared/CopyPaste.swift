@@ -41,10 +41,19 @@ enum CopyPaste {
 @MainActor
 protocol TextClipboard: AnyObject {
     var text: String? { get set }
+    /// Asks without reading. True with a nil `text`: the system said no.
+    var hasText: Bool { get }
 }
 
 @MainActor
 final class SystemClipboard: TextClipboard {
+    var hasText: Bool {
+        #if os(iOS)
+        UIPasteboard.general.hasStrings
+        #else
+        NSPasteboard.general.availableType(from: [.string]) != nil
+        #endif
+    }
     var text: String? {
         get {
             #if os(iOS)

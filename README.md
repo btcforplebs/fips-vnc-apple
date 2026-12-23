@@ -25,8 +25,8 @@ FIPS Node proves its key first (`NodeProof.swift`), on iPhone, iPad and Mac:
 
 - The first time, you tap Copy on FIPS Node's Home and Paste in FIPS VNC. The app
   checks every character against the npub that signed the `hello` (only spaces and
-  line breaks around the pasted text are ignored), then keeps it in the Keychain. It
-  reads the clipboard only when you tap Paste. A different npub stops there and
+  line breaks around the pasted text are ignored), then keeps it in the Keychain. The
+  system's Paste button hands over the text; the app doesn't read the clipboard. A different npub stops there and
   sends nothing. Keys compared by eye in build 2 must be pasted once.
 - FIPS VNC shows or copies this device's npub only after that, so it can't offer a
   stand-in's npub to paste.
