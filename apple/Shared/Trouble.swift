@@ -41,6 +41,8 @@ struct Trouble: LocalizedError, Equatable {
 
     static let silentMac = Trouble(message: "FIPS Node is on here, but the Mac didn't answer. FIPS VNC can't tell which one it is: the Mac is asleep or off the mesh, Screen Sharing is off, or the Mac doesn't trust this device yet.", retry: true)
     static let lost = Trouble(message: "The connection to the Mac was lost.", retry: true)
+    /// It broke the protocol: never dialed again by itself.
+    static let unreadable = Trouble(message: "The Mac sent something FIPS VNC can't read, so the session was ended.")
     static let tooSlow = Trouble(message: "The Mac took too long to answer.", retry: true)
 
     /// `loginSent`: this attempt already handed over a login.
@@ -55,7 +57,7 @@ struct Trouble: LocalizedError, Equatable {
             case .authentication(let a): return login(a)
             case .connection(let c): return connection(c, loginSent: loginSent)
             case .protocol(.noData): return dropped(loginSent)
-            case .protocol: return Trouble(message: v.localizedDescription)
+            case .protocol: return unreadable
             }
         }
         // RoyalVNCKit throws some of these without their VNCError wrapper.
@@ -81,6 +83,7 @@ struct Trouble: LocalizedError, Equatable {
 
     private static func connection(_ c: VNCError.ConnectionError, loginSent: Bool) -> Trouble {
         switch c {
+        case .closedDuringHandshake(_, let e as VNCError) where e.isUnreadable: unreadable
         case .closedDuringHandshake(let phase, _) where phase == "Receive Protocol Version": silentMac
         case .failed(let e as NWError): network(e, loginSent: loginSent)
         default: dropped(loginSent)
@@ -102,5 +105,16 @@ struct Trouble: LocalizedError, Equatable {
     /// login and the picture is never dialed again by itself.
     private static func dropped(_ loginSent: Bool) -> Trouble {
         loginSent ? Trouble(message: "The Mac hung up after the login was sent. Check your user name and password, then try again.") : lost
+    }
+}
+
+private extension VNCError {
+    /// What arrived makes no sense (a line that just ended is `.noData`).
+    var isUnreadable: Bool {
+        switch self {
+        case .protocol(.noData): false
+        case .protocol: true
+        default: false
+        }
     }
 }

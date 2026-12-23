@@ -93,10 +93,12 @@ Debug-only launch args: `-fipsvnc.seed "Name|npub"`, `-fipsvnc.autoconnect YES`,
     tools/fetch_secp256k1.sh
     cd apple && xcodegen
     xcodebuild -scheme FipsVNCTests -destination 'platform=macOS' test
+    xcodebuild -scheme FipsVNCTests -destination 'platform=macOS' -configuration Release ENABLE_TESTABILITY=YES test
     xcodebuild -scheme FipsVNC-Mac build
     xcodebuild -scheme FipsVNC-iOS -sdk iphonesimulator build
 
-The tests run whole sessions through the two stand-ins.
+The tests run whole sessions through the two stand-ins. Run them in Release too:
+`HostileMacTests` checks what ships, without RoyalVNCKit's debug-only checks.
 
 ## Safety
 
@@ -105,6 +107,10 @@ The tests run whole sessions through the two stand-ins.
 - A stream's 127.0.0.1 port takes one connection within 10 s and drops any
   other. The app holds the port until the session ends, so no other app can take
   the number while a login may go there.
+- A Mac that sends something the app can't read (a picture that ends too soon or
+  lies outside any screen, impossible sizes or login numbers) ends the session with
+  an error and isn't dialed again by itself. A screen may have up to 67 million
+  pixels, more than three 6K displays side by side.
 - The Mac app runs in App Sandbox (outgoing network only).
 - The FIPS Node key you pasted once must sign before any login leaves (above).
   The node's run number isn't part of its signature.

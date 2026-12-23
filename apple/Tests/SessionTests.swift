@@ -414,6 +414,30 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(screen.lines.filter { $0.hasPrefix("login") }, ["login ['me', 'typed']"])
     }
 
+    // MARK: A hostile Mac (HostileMacTests has the rest)
+
+    /// The picture part after the first picture ends too soon, or the screen
+    /// shrinks to nothing: say so, and don't dial again.
+    func testAPictureThatMakesNoSenseEndsTheSession() async throws {
+        saved = "typed"
+        for bytes in ["00000001" + "0000000000400040" + "00000010" + "00000008" + "780100010" + "0feff00",
+                      "00000001" + "0000000000000000" + "ffffff21"] {
+            try await rig(["--ask-password", "--then", bytes])
+            session.connect(name: "Test", npub: Self.npub, user: "me", password: "typed", route: .fipsNodeStream)
+            try await until("ended") { self.session.phase == .lost(.unreadable) || self.session.phase == .failed(.unreadable) }
+            try await Task.sleep(for: .seconds(1))
+            XCTAssertEqual(streams, 1)
+            XCTAssertNil(session.connection)
+            try await tearDown()
+        }
+    }
+
+    func testAScreenOfNoSizeIsRefused() async throws {
+        try await rig(["--size", "0x0"])
+        session.connect(name: "Test", npub: Self.npub, user: "", password: "", route: .fipsNodeStream)
+        try await until("failed") { self.session.phase == .failed(.unreadable) }
+    }
+
     // MARK: Phone lock and network changes
 
     func testADropInTheBackgroundWaitsForTheApp() async throws {
