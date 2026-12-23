@@ -1,0 +1,182 @@
+diff --git a/Package.swift b/Package.swift
+index 6e61884..fcabb55 100644
+--- a/Package.swift
++++ b/Package.swift
+@@ -50,9 +50,9 @@ let package = Package(
+     dependencies: [
+         // TODO: Switch back to main repo once our FoundationEssentials changes are merged upstream
+ //        .package(url: "https://github.com/krzyzanowskim/CryptoSwift.git", from: "1.9.0")
+-        .package(url: "https://github.com/royalapplications/CryptoSwift.git", branch: "foundationessentials"),
++        .package(url: "https://github.com/royalapplications/CryptoSwift.git", revision: "a59b4d91ebb22011656c830f874fe7152e183a57"),
+         
+-        .package(url: "https://github.com/troughton/Cstb", from: "1.0.6")
++        .package(url: "https://github.com/troughton/Cstb", exact: "1.0.6")
+     ],
+ 
+     targets: [
+diff --git a/Sources/RoyalVNCKit/Extensions/Queue.swift b/Sources/RoyalVNCKit/Extensions/Queue.swift
+index 5cbe4c6..17f8742 100644
+--- a/Sources/RoyalVNCKit/Extensions/Queue.swift
++++ b/Sources/RoyalVNCKit/Extensions/Queue.swift
+@@ -4,30 +4,24 @@ import FoundationEssentials
+ import Foundation
+ #endif
+ 
+-struct Queue<T> {
++/// FIPS VNC: a locked class. The app enqueues input on the main thread while the
++/// send loop dequeues on another; the unlocked array was a data race.
++final class Queue<T> {
+ 	private var list = [T]()
++	private let lock = NSLock()
+ 
+-	mutating func enqueue(_ element: T) {
++	func enqueue(_ element: T) {
++		lock.lock(); defer { lock.unlock() }
+ 		list.append(element)
+ 	}
+ 
+-	mutating func dequeue() -> T? {
+-		guard !isEmpty else { return nil }
+-
+-		return list.removeFirst()
++	func dequeue() -> T? {
++		lock.lock(); defer { lock.unlock() }
++		return list.isEmpty ? nil : list.removeFirst()
+ 	}
+ 
+-	mutating func clear() {
++	func clear() {
++		lock.lock(); defer { lock.unlock() }
+ 		list.removeAll()
+ 	}
+-
+-	func peek() -> T? {
+-		guard !isEmpty else { return nil }
+-
+-		return list[0]
+-	}
+-
+-	var isEmpty: Bool {
+-		list.isEmpty
+-	}
+ }
+diff --git a/Sources/RoyalVNCKit/Protocol/Messages/ServerToClient/ServerCutText.swift b/Sources/RoyalVNCKit/Protocol/Messages/ServerToClient/ServerCutText.swift
+index b7c27bb..2309afb 100644
+--- a/Sources/RoyalVNCKit/Protocol/Messages/ServerToClient/ServerCutText.swift
++++ b/Sources/RoyalVNCKit/Protocol/Messages/ServerToClient/ServerCutText.swift
+@@ -12,6 +12,8 @@ extension VNCProtocol {
+ 
+ 		static let stringEncoding: String.Encoding = .isoLatin1
+ 
++		static let maximumTextLength = 1024 * 1024
++
+         let messageType: UInt8
+         let text: String
+ 
+@@ -27,24 +29,25 @@ extension VNCProtocol.ServerCutText {
+ 		let length = try await receiveLength(connection: connection,
+ 											 logger: logger)
+ 
+-		if length >= 0 { // Standard Message
+-			let text = try await connection.readString(encoding: Self.stringEncoding,
+-													   length: .init(length))
+-
+-			return .init(messageType: Self.messageType,
+-						 text: text,
+-						 extended: nil)
+-		} else { // Extended Message
+-			let extendedLength = Int32(abs(length))
++		// FIPS VNC: the length is the far side's word (up to 2 GB), so long text is
++		// read past in pieces, never held. Negative = the extended form, which this
++		// client never asks for: read past too, so the next message still lines up.
++		guard length >= 0, length <= Self.maximumTextLength else {
++			var left = abs(length)
++			while left > 0 {
++				let step = min(left, 64 * 1024)
++				_ = try await connection.readBuffered(length: step)
++				left -= step
++			}
++			return .init(messageType: Self.messageType, text: "", extended: nil)
++		}
+ 
+-			let extended = try await ExtendedServerCutText.receive(connection: connection,
+-																   logger: logger,
+-																   length: extendedLength)
++		let text = try await connection.readString(encoding: Self.stringEncoding,
++												   length: length)
+ 
+-			return .init(messageType: Self.messageType,
+-						 text: "",
+-						 extended: extended)
+-		}
++		return .init(messageType: Self.messageType,
++					 text: text,
++					 extended: nil)
+     }
+ }
+ 
+diff --git a/Sources/RoyalVNCKit/SDK/Connection/VNCConnection+API.swift b/Sources/RoyalVNCKit/SDK/Connection/VNCConnection+API.swift
+index c99c5a3..7869fcb 100644
+--- a/Sources/RoyalVNCKit/SDK/Connection/VNCConnection+API.swift
++++ b/Sources/RoyalVNCKit/SDK/Connection/VNCConnection+API.swift
+@@ -42,6 +42,31 @@ public extension VNCConnection {
+ 	}
+ }
+ 
++// MARK: - FIPS VNC
++public extension VNCConnection {
++	/// Put `text` on the far side's clipboard, once. False, and nothing sent, when
++	/// RFB's Latin-1 clipboard can't carry it (ClientCutText would send an empty
++	/// text, which clears the far clipboard).
++	func sendClipboardText(_ text: String) -> Bool {
++		guard connectionState.status == .connected,
++			  text.data(using: VNCProtocol.ClientCutText.stringEncoding) != nil else { return false }
++
++		enqueueClientCutTextMessage(text)
++
++		return true
++	}
++
++	/// Ask for one pixel, whether it changed or not: a live far side always
++	/// answers with a framebuffer update.
++	func requestLivenessUpdate() {
++		enqueueClientToServerMessage(VNCProtocol.FramebufferUpdateRequest(incremental: false,
++																		  xPosition: 0,
++																		  yPosition: 0,
++																		  width: 1,
++																		  height: 1))
++	}
++}
++
+ // MARK: - Mouse Input
+ public extension VNCConnection {
+ #if canImport(ObjectiveC)
+diff --git a/Sources/RoyalVNCKit/SDK/Connection/VNCConnection+Receive.swift b/Sources/RoyalVNCKit/SDK/Connection/VNCConnection+Receive.swift
+index 89e0abb..68b61a8 100644
+--- a/Sources/RoyalVNCKit/SDK/Connection/VNCConnection+Receive.swift
++++ b/Sources/RoyalVNCKit/SDK/Connection/VNCConnection+Receive.swift
+@@ -107,6 +107,8 @@ private extension VNCConnection {
+ 
+ 		logger.logDebug("Received Clipboard Text from Server")
+ 
++		if !text.isEmpty { serverCutTextHandler?(text) }
++
+ 		guard settings.isClipboardRedirectionEnabled else { return }
+ 
+ 		clipboard.text = text
+diff --git a/Sources/RoyalVNCKit/SDK/Connection/VNCConnection.swift b/Sources/RoyalVNCKit/SDK/Connection/VNCConnection.swift
+index 8e81653..889c53d 100644
+--- a/Sources/RoyalVNCKit/SDK/Connection/VNCConnection.swift
++++ b/Sources/RoyalVNCKit/SDK/Connection/VNCConnection.swift
+@@ -44,6 +44,11 @@ public final class VNCConnection: NSObjectOrAnyObject {
+     
+     public let framebufferAllocator: VNCFramebufferAllocator?
+ 
++	/// FIPS VNC: text the far side copied. Called whatever
++	/// `isClipboardRedirectionEnabled` says; the app decides what to do with it.
++	/// Set before `connect()`.
++	public var serverCutTextHandler: ((String) -> Void)?
++
+ 	// MARK: - Private Properties
+ 	private let queue = DispatchQueue(label: "com.royalapps.royalvnc.connectionqueue",
+ 									  attributes: .concurrent)

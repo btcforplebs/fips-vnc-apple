@@ -9,17 +9,29 @@ import RoyalVNCKit
 struct RemoteScreen: View {
     @EnvironmentObject var session: Session
     @State private var keyboard = false
+    @AppStorage(CopyPaste.settingKey) private var copyPaste = false
 
     var body: some View {
         ZStack(alignment: .top) {
             Color.black.ignoresSafeArea()
             if let fb = session.framebuffer {
                 ScreenHost(framebuffer: fb, session: session, keyboard: $keyboard).ignoresSafeArea()
+                    .allowsHitTesting(session.isConnected)
+            }
+            if !session.isConnected {
+                Color.black.opacity(0.6).ignoresSafeArea()
+                ReconnectCard().frame(maxHeight: .infinity)
             }
             HStack(spacing: 8) {
                 Text(session.macName).font(.subheadline.weight(.semibold)).foregroundStyle(Theme.textPrimary)
-                Text(session.phase.line).font(.caption).foregroundStyle(Theme.textSecondary).lineLimit(1)
+                Text(session.isConnected ? session.notice ?? session.phase.line : "Not connected").font(.caption).foregroundStyle(Theme.textSecondary).lineLimit(1)
                 Spacer(minLength: 8)
+                if copyPaste {
+                    Button { session.sendClipboard() } label: {
+                        Image(systemName: "doc.on.clipboard").frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("Send copied text to the Mac")
+                }
                 Button { keyboard.toggle() } label: {
                     Image(systemName: keyboard ? "keyboard.chevron.compact.down" : "keyboard")
                         .frame(width: 44, height: 44)
@@ -35,6 +47,7 @@ struct RemoteScreen: View {
             .background(Theme.panel.opacity(0.92), in: Capsule())
             .padding(.horizontal, 10).padding(.top, 4)
         }
+        .onChange(of: session.isConnected) { _, on in if !on { keyboard = false } }
         .statusBarHidden()
     }
 }
@@ -51,6 +64,7 @@ struct ScreenHost: UIViewRepresentable {
     }
 
     func updateUIView(_ v: ZoomView, context: Context) {
+        v.screen.show(framebuffer)   // a reconnect brings a new one
         if keyboard, !v.screen.isFirstResponder { v.screen.becomeFirstResponder() }
         if !keyboard, v.screen.isFirstResponder { v.screen.resignFirstResponder() }
     }
@@ -135,6 +149,10 @@ final class ScreenView: UIView, FrameSink, UIKeyInput {
     }
 
     // MARK: Frames
+
+    func show(_ fb: VNCFramebuffer) {
+        if fb !== framebuffer { framebufferDidResize(fb) }
+    }
 
     func framebufferDidResize(_ fb: VNCFramebuffer) {
         framebuffer = fb

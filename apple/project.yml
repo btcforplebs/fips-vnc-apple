@@ -6,15 +6,15 @@ options:
     macOS: "14.0"
 packages:
   RoyalVNCKit:
-    url: https://github.com/royalapplications/royalvnc.git
-    revision: 090b96eddeee183e9fec293c5cd881d302a4349d
+    # Pinned and patched: run tools/fetch_royalvnc.sh first.
+    path: Vendor/royalvnc
 settings:
   base:
     SWIFT_VERSION: "5.0"
     CODE_SIGN_STYLE: Manual
     CODE_SIGN_IDENTITY: "-"
-    DEVELOPMENT_TEAM: ""
-    MARKETING_VERSION: "0.1.0"
+    DEVELOPMENT_TEAM: 525WQ48Y72
+    MARKETING_VERSION: "1.0"
     CURRENT_PROJECT_VERSION: "1"
 targets:
   FipsVNC-iOS:
@@ -26,25 +26,22 @@ targets:
         # A dynamic framework: without embedding, the app dies at launch
         # outside Xcode's build folder (dyld: RoyalVNCKit not loaded).
         embed: true
-      - framework: ../core/build/FipsVNCCore.xcframework
-        embed: false
-      - sdk: CoreBluetooth.framework
-      - sdk: SystemConfiguration.framework
       - sdk: Security.framework
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: media.loge.fipsvnc.ios
-        # libfipsvnc's simulator slice is arm64 only.
-        EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
+        PRODUCT_BUNDLE_IDENTIFIER: com.havenapp.fipsvnc
         PRODUCT_NAME: FIPS VNC
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
+        # The app's own cryptography only logs in to the Mac (Apple's Screen
+        # Sharing login). FIPS Node, a separate app, encrypts the connection.
+        INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
-        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "FIPS VNC reaches FIPS Node on this device and mesh peers on your network."
-        INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription: "FIPS can link to nearby devices over Bluetooth."
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "FIPS VNC reaches FIPS Node on this device."
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
   FipsVNC-Mac:
     type: application
@@ -55,10 +52,6 @@ targets:
         # A dynamic framework: without embedding, the app dies at launch
         # outside Xcode's build folder (dyld: RoyalVNCKit not loaded).
         embed: true
-      - framework: ../core/build/FipsVNCCore.xcframework
-        embed: false
-      - sdk: CoreBluetooth.framework
-      - sdk: SystemConfiguration.framework
       - sdk: Security.framework
     settings:
       base:
@@ -66,21 +59,24 @@ targets:
         PRODUCT_NAME: FIPS VNC
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
+        INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
         # App Sandbox + hardened runtime: needed for a Mac upload, and the app
-        # gets only network and Bluetooth, not the user's files.
+        # gets only outgoing network, not the user's files.
         ENABLE_HARDENED_RUNTIME: YES
         CODE_SIGN_ENTITLEMENTS: Mac/FipsVNC-Mac.entitlements
-        INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription: "FIPS can link to nearby devices over Bluetooth."
   FipsVNCTests:
     type: bundle.unit-test
     platform: macOS
-    # Pure rules only (no app host, no Keychain).
+    # The rules, and whole sessions through tools/test_bridge.py to
+    # tools/test_screen.py (127.0.0.1 only; no app host, no Keychain).
     sources:
       - Tests
-      - path: Shared/KeyStore.swift
-      - path: Shared/RouteGuard.swift
-      - path: Shared/StreamHop.swift
-      - path: Shared/DialGate.swift
+      - path: Shared
+        includes: [MeshName.swift, RouteGuard.swift, StreamHop.swift, DialGate.swift, FipsNodeRoute.swift, KeyStore.swift, Session.swift, Reconnect.swift, Trouble.swift, CopyPaste.swift]
+    dependencies:
+      - package: RoyalVNCKit
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: media.loge.fipsvnc.tests

@@ -4,14 +4,9 @@
 <dict>
 	<key>com.apple.security.app-sandbox</key>
 	<true/>
-	<!-- The in-process FIPS node dials peers; RoyalVNCKit dials the loopback forward. -->
+	<!-- FIPS Node's bridge (127.0.0.1:4240) and RoyalVNCKit dialing the Mac
+	     through FIPS Node's tunnel. No node here, so no listener and no Bluetooth. -->
 	<key>com.apple.security.network.client</key>
-	<true/>
-	<!-- The forward's one-shot 127.0.0.1 listener, and the node's UDP sockets. -->
-	<key>com.apple.security.network.server</key>
-	<true/>
-	<!-- FIPS links to nearby devices over Bluetooth. -->
-	<key>com.apple.security.device.bluetooth</key>
 	<true/>
 </dict>
 </plist>

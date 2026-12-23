@@ -13,7 +13,7 @@ import Darwin
 ///
 /// RoyalVNCKit dials a host and port itself (it has no way to take our
 /// socket), so the checked socket is spliced to a one-shot loopback port of
-/// ours, the same shape as the own-node route's forward.
+/// ours.
 enum StreamHop {
     struct Offer: Equatable {
         let local: UInt16
@@ -21,9 +21,22 @@ enum StreamHop {
         let proof: String
     }
 
-    struct Refused: LocalizedError {
-        let message: String
-        var errorDescription: String? { message }
+    private static func refused(_ m: String, _ step: SetupStep? = nil, retry: Bool = false) -> Trouble {
+        Trouble(message: m, step: step, retry: retry)
+    }
+
+    /// FIPS Node's bridge. Debug builds can point at a stand-in
+    /// (`-fipsvnc.bridgePort`); Release always uses the real one.
+    static let bridgePort: UInt16 = {
+        #if DEBUG
+        if let p = UInt16(exactly: UserDefaults.standard.integer(forKey: "fipsvnc.bridgePort")), p > 0 { return p }
+        #endif
+        return 4240
+    }()
+
+    /// The bridge contract's v1 `stream` request.
+    static func request(npub: String, port: UInt16) -> Data {
+        Data(#"{"v":1,"op":"stream","npub":"\#(npub)","port":\#(port),"app":"FIPS VNC"}"#.utf8)
     }
 
     /// How long RoyalVNCKit has to connect to our loopback port.
@@ -32,46 +45,53 @@ enum StreamHop {
     /// The bridge's answer to `stream`, or why not (pure, tested).
     static func parseOffer(_ reply: Data, npub: String, port: UInt16) throws -> Offer {
         guard let o = (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any], o["op"] as? String == "stream" else {
-            throw Refused(message: "FIPS Node gave no answer it understands. Update FIPS Node.")
+            throw refused("FIPS Node gave an answer FIPS VNC doesn't understand. Update both apps.")
         }
         if let e = o["error"] as? String {
             switch e {
-            case "not_connected": throw Refused(message: "FIPS Node isn't connected to the mesh yet.")
-            case "unsupported": throw Refused(message: "This FIPS Node can't open streams. Update FIPS Node.")
-            default: throw Refused(message: "FIPS Node refused the stream (\(e)).")
+            case "not_connected": throw refused("FIPS Node is installed, but its node isn't running yet.", .fipsNodeHere, retry: true)
+            case "invalid_name", "invalid_input": throw refused("FIPS Node doesn't accept that npub. Check it under Edit.")
+            case "no_service": throw refused("That npub is this device's own FIPS Node, not the Mac's. Change it under Edit.")
+            case "refused": throw refused("FIPS Node has too many connections open right now. Try again in a moment.", retry: true)
+            case "unsupported": throw refused("This FIPS Node can't open streams. Update FIPS Node.", .fipsNodeHere)
+            default: throw refused("FIPS Node refused the connection.")
             }
         }
-        guard o["ok"] as? String == "stream", o["npub"] as? String == npub, (o["port"] as? NSNumber)?.intValue == Int(port),
+        guard (o["v"] as? NSNumber)?.intValue == 1, o["ok"] as? String == "stream", o["npub"] as? String == npub, (o["port"] as? NSNumber)?.intValue == Int(port),
               let l = (o["local"] as? NSNumber)?.intValue, let local = UInt16(exactly: l), local > 0,
               let token = o["token"] as? String, isToken(token), let proof = o["proof"] as? String, isToken(proof)
-        else { throw Refused(message: "FIPS Node's stream answer didn't match the request.") }
+        else { throw refused("FIPS Node's answer didn't match the request, so nothing was sent.") }
         return Offer(local: local, token: token, proof: proof)
     }
+
+    /// No bridge answer: FIPS Node isn't installed, or isn't on.
+    static let notOn = Trouble(message: "FIPS VNC connects through FIPS Node. Install FIPS Node on this device and turn it on, then try again.",
+                               step: .fipsNodeHere, retry: true)
 
     static func isToken(_ s: String) -> Bool {
         s.utf8.count == 32 && s.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
     /// Ask FIPS Node's bridge for a stream to `npub:port`.
-    static func ask(npub: String, port: UInt16, timeout: TimeInterval = 3) throws -> Offer {
-        var n = npub.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if n.hasSuffix(".") { n.removeLast() }
-        if n.hasSuffix(".fips") { n.removeLast(5) }
-        let req = Array(#"{"v":1,"op":"stream","npub":"\#(n)","port":\#(port),"app":"FIPS VNC"}"#.utf8)
+    static func ask(npub: String, port: UInt16, timeout: TimeInterval = 3, bridge: UInt16 = bridgePort) throws -> Offer {
+        let n = MeshName.clean(npub)
+        // Only a real npub reaches the request text.
+        guard MeshName.key(npub: n) != nil else { throw refused("That isn't a valid npub. Check it under Edit.") }
+        let req = [UInt8](request(npub: n, port: port))
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
-        guard fd >= 0 else { throw Refused(message: "No socket for FIPS Node's bridge.") }
+        guard fd >= 0 else { throw refused("No socket for FIPS Node's bridge.") }
         defer { close(fd) }
         var tv = timeval(tv_sec: Int(timeout), tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-        var addr = loopback(4240)
+        var addr = loopback(bridge)
         // connect(): only the bridge's own address and port can answer.
         let ok = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 }
         }
-        guard ok, send(fd, req, req.count, 0) == req.count else { throw Refused(message: "FIPS Node isn't on.") }
+        guard ok, send(fd, req, req.count, 0) == req.count else { throw notOn }
         var buf = [UInt8](repeating: 0, count: 2048)
         let got = recv(fd, &buf, buf.count, 0)
-        guard got > 0 else { throw Refused(message: "FIPS Node isn't on. Turn it on, or switch off \"Use FIPS Node\".") }
+        guard got > 0 else { throw notOn }
         return try parseOffer(Data(buf[..<got]), npub: n, port: port)
     }
 
@@ -79,7 +99,7 @@ enum StreamHop {
     /// returned socket is spliced to the Mac's npub:port.
     static func open(_ offer: Offer, timeout: TimeInterval = 5) throws -> Int32 {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw Refused(message: "No socket for the stream.") }
+        guard fd >= 0 else { throw refused("No socket for the stream.") }
         var tv = timeval(tv_sec: Int(timeout), tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         var one: Int32 = 1
@@ -91,7 +111,7 @@ enum StreamHop {
         let line = Array("\(offer.token)\n".utf8)
         guard ok, send(fd, line, line.count, 0) == line.count, let back = readLine(fd), back == offer.proof else {
             close(fd)
-            throw Refused(message: "FIPS Node's stream didn't prove itself, so nothing was sent.")
+            throw refused("FIPS Node's connection didn't prove itself, so nothing was sent.")
         }
         tv = timeval(tv_sec: 0, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
@@ -120,6 +140,8 @@ enum StreamHop {
         private let lock = NSLock()
         private var live = true          // false once the thread has closed everything
         private var cancelled = false
+        private var farEnded = false    // the Mac's side of the stream is over
+        private var farEnd: (() -> Void)?
         private var conn: Int32 = -1     // the accepted loopback connection
         private let upstream: Int32
         private let wakeR: Int32, wakeW: Int32
@@ -142,7 +164,7 @@ enum StreamHop {
             if c >= 0 {
                 var one: Int32 = 1
                 setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-                StreamHop.splice(c, upstream, close: false)
+                StreamHop.splice(c, upstream, close: false) { [self] in endFar() }
             }
             lock.lock()
             if c >= 0 { close(c) }
@@ -161,13 +183,36 @@ enum StreamHop {
             if conn >= 0 { shutdown(conn, SHUT_RDWR); shutdown(upstream, SHUT_RDWR) }
         }
 
+        private func endFar() {
+            lock.lock()
+            farEnded = true
+            let tell = farEnd
+            farEnd = nil
+            lock.unlock()
+            tell?()
+        }
+
+        /// Call `tell` once, when the Mac's side ends (at once if it has).
+        /// RoyalVNCKit doesn't read while it waits for a login, so it can't
+        /// see a line that dies then.
+        func onFarEnd(_ tell: @escaping () -> Void) {
+            lock.lock()
+            let over = farEnded
+            if !over { farEnd = tell }
+            lock.unlock()
+            if over { tell() }
+        }
+
+        /// The stream can still carry a login to the Mac.
+        var isOpen: Bool { lock.lock(); defer { lock.unlock() }; return live && !cancelled && !farEnded }
+
         /// True until the port and both sockets are closed (tests).
         var isLive: Bool { lock.lock(); defer { lock.unlock() }; return live }
     }
 
     static func forward(_ upstream: Int32) throws -> Forward {
         let l = socket(AF_INET, SOCK_STREAM, 0)
-        guard l >= 0 else { close(upstream); throw Refused(message: "No local socket.") }
+        guard l >= 0 else { close(upstream); throw refused("No local socket.") }
         var addr = loopback(0)
         var len = socklen_t(MemoryLayout<sockaddr_in>.size)
         let bound = withUnsafeMutablePointer(to: &addr) {
@@ -176,12 +221,13 @@ enum StreamHop {
             }
         }
         var wake: [Int32] = [-1, -1]
-        guard bound, pipe(&wake) == 0 else { close(l); close(upstream); throw Refused(message: "No local port.") }
+        guard bound, pipe(&wake) == 0 else { close(l); close(upstream); throw refused("No local port.") }
         return Forward(port: UInt16(bigEndian: addr.sin_port), listener: l, upstream: upstream, wake: (wake[0], wake[1]))
     }
 
-    /// Copy both ways until either side ends, then close both.
-    static func splice(_ a: Int32, _ b: Int32, close closeBoth: Bool = true) {
+    /// Copy both ways until both sides end, then close both. `bEnded` runs when
+    /// nothing more comes from `b`.
+    static func splice(_ a: Int32, _ b: Int32, close closeBoth: Bool = true, bEnded: (() -> Void)? = nil) {
         let done = DispatchGroup()
         for (from, to) in [(a, b), (b, a)] {
             done.enter()
@@ -200,6 +246,7 @@ enum StreamHop {
                 }
                 shutdown(to, SHUT_WR)
                 shutdown(from, SHUT_RD)
+                if from == b { bEnded?() }
                 done.leave()
             }
         }

@@ -6,6 +6,11 @@ the mesh. Never used against a real Mac; Logen's Mac asks for its login.
 
     python3 tools/test_screen.py [port]   (default 5901, 127.0.0.1 only)
 
+--ask-password wants a VNC password (any is taken; its answer to one fixed
+challenge is logged, so tests can tell two passwords apart), --refuse-login
+turns every one down. --copy TEXT puts text on the viewer's clipboard after the
+first picture; text the viewer sends is logged.
+
 On a stock upstream FIPS node (fips0 TUN), serve the mesh the upstream way:
 bind the fixed port on [::] and let the app itself decide who may stay.
 
@@ -24,8 +29,11 @@ allowed npub's address (Tron S1 on e142d5b). So the connection's LOCAL
 address must be this node's own fd address (--own, an npub or fd address),
 which only fips0 holds; binding [::] without --own is refused.
 """
-import argparse, hashlib, ipaddress, socket, struct, sys, threading, time
-from PIL import Image, ImageDraw, ImageFont
+import argparse, hashlib, ipaddress, socket, struct, sys, threading, time, unicodedata
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:   # no Pillow: one flat colour, enough for the unit tests
+    Image = None
 
 W, H = 1280, 800
 
@@ -68,6 +76,9 @@ ap.add_argument("--bind", default="127.0.0.1")
 ap.add_argument("--allow", action="append", default=[], metavar="NPUB_OR_FD")
 ap.add_argument("--own", metavar="NPUB_OR_FD", help="this node's npub or fd address; required with an allow list")
 ap.add_argument("--address-of", metavar="NPUB", help="print the npub's fd address and exit")
+ap.add_argument("--ask-password", action="store_true")
+ap.add_argument("--refuse-login", action="store_true")
+ap.add_argument("--copy", metavar="TEXT")
 args = ap.parse_args()
 if args.address_of:
     print(fips_address(args.address_of))
@@ -93,7 +104,13 @@ def font(size):
             pass
     return ImageFont.load_default()
 
+class Flat:
+    def tobytes(self):
+        return bytes((20, 40, 90)) * (W * H)
+
 def desktop():
+    if Image is None:
+        return Flat()
     im = Image.new("RGB", (W, H))
     d = ImageDraw.Draw(im)
     for y in range(H):
@@ -117,6 +134,7 @@ class Client(threading.Thread):
         self.c = conn
         self.im = desktop()
         self.dirty = True
+        self.copied = False
         self.fmt = (32, 24, 0, 1, 255, 255, 255, 16, 8, 0)  # bpp depth big true rmax gmax bmax rs gs bs
 
     def rx(self, n):
@@ -151,8 +169,18 @@ class Client(threading.Thread):
         try:
             c.sendall(b"RFB 003.008\n")
             self.rx(12)
-            c.sendall(bytes([1, 1]))          # one type: None
-            self.rx(1)
+            if args.ask_password:
+                c.sendall(bytes([1, 2]))      # one type: VNC password
+                self.rx(1)
+                c.sendall(bytes(range(16)))
+                print("login", self.rx(16).hex(), flush=True)
+                if args.refuse_login:
+                    why = b"no"
+                    c.sendall(struct.pack(">II", 1, len(why)) + why)
+                    return
+            else:
+                c.sendall(bytes([1, 1]))      # one type: None
+                self.rx(1)
             c.sendall(struct.pack(">I", 0))   # OK
             self.rx(1)                        # ClientInit
             name = b"Test screen (FIPS rig)"
@@ -168,23 +196,33 @@ class Client(threading.Thread):
                     self.rx(4 * n)
                 elif t == 3:
                     inc, x, y, w, h = struct.unpack(">BHHHH", self.rx(9))
+                    if (w, h) == (1, 1):      # the viewer checks the line is alive
+                        print("liveness", flush=True)
+                        c.sendall(struct.pack(">BxH", 0, 1) + struct.pack(">HHHHi", x, y, 1, 1, 0) + self.pixels()[:4])
+                        continue
                     if inc and not self.dirty:
                         time.sleep(0.1)
                         c.sendall(struct.pack(">BxH", 0, 0))
                         continue
                     self.dirty = False
                     c.sendall(struct.pack(">BxH", 0, 1) + struct.pack(">HHHHi", 0, 0, W, H, 0) + self.pixels())
+                    if args.copy is not None and not self.copied:
+                        self.copied = True
+                        t = unicodedata.normalize("NFC", args.copy).encode("latin-1")
+                        c.sendall(struct.pack(">BxxxI", 3, len(t)) + t)
                 elif t == 4:
                     self.rx(7)
                 elif t == 5:
                     mask, x, y = struct.unpack(">BHH", self.rx(5))
                     if mask & 1:
                         print(f"click at {x},{y}", flush=True)
+                        if Image is None:
+                            continue
                         ImageDraw.Draw(self.im).ellipse([x - 9, y - 9, x + 9, y + 9], fill=(90, 183, 224))
                         self.dirty = True
                 elif t == 6:
                     n = struct.unpack(">3xI", self.rx(7))[0]
-                    self.rx(n)
+                    print("clipboard", ascii(self.rx(n).decode("latin-1")), flush=True)
                 else:
                     print("unknown message", t, flush=True)
                     return
@@ -205,7 +243,7 @@ if fam == socket.AF_INET6:
     s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
 s.bind((args.bind, PORT))
 s.listen()
-print(f"test screen on [{args.bind}]:{PORT}, allow {sorted(ALLOWED.values()) or 'loopback only'}", flush=True)
+print(f"test screen on [{args.bind}]:{s.getsockname()[1]}, allow {sorted(ALLOWED.values()) or 'loopback only'}", flush=True)
 while True:
     conn, peer = s.accept()
     who = caller(peer)

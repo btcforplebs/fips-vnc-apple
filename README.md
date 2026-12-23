@@ -1,60 +1,99 @@
 # FIPS VNC
 
-Screen share with a Mac by its FIPS npub, straight over the FIPS mesh. No
-system VPN on the client: the app runs its own FIPS node in-process and a
-small userspace TCP stack (smoltcp) that turns `<npub>:5900` into a loopback
-port. The VNC side is RoyalVNCKit (MIT), which speaks macOS Screen Sharing's
-Apple Remote Desktop login.
+Screen share with a Mac by its FIPS npub, over the FIPS mesh. FIPS VNC has
+no node of its own: it connects only through
+[FIPS Node](https://github.com/btcforplebs/fips-apple) on the same device.
+With FIPS Node off or missing, the app says "Install or turn on FIPS Node" and
+dials nothing. The VNC side is RoyalVNCKit (MIT), which speaks macOS Screen
+Sharing's Apple Remote Desktop login.
+
+## Routes
+
+- iPhone and iPad: FIPS Node's bridge `stream` op (127.0.0.1:4240, fips-apple
+  `docs/BRIDGE_CONTRACT.md`). FIPS Node's node opens the link to the Mac's
+  npub:5900; the app checks the offer's token/proof before RoyalVNCKit sends a
+  byte (`StreamHop.swift`).
+- Mac: FIPS Node's tunnel, straight to the Mac's `fd…` address, with
+  `RouteGuard` checking the kernel really routes it through FIPS Node's
+  tunnel before the login leaves (`FipsNodeRoute.swift`).
+
+The bridge is v1, with no pairing: any app on the device may use FIPS Node, and
+FIPS Node dropped its pairing. FIPS VNC sends only the contract's v1 `status`
+and `stream` requests.
+
+## Set up a Mac
+
+1. On this device: install FIPS Node and turn it on.
+2. On the Mac: System Settings › General › Sharing › Screen Sharing on, the Mac
+   awake, FIPS Node on.
+3. In FIPS Node on the Mac, under Peers, add this device's FIPS Node npub (FIPS
+   VNC shows it with a Copy button).
+4. In FIPS VNC: Add a Mac with the Mac's FIPS npub, then log in with your Mac
+   user name and password.
+
+When a connection fails, the app marks a step only if it knows that step failed.
+A Mac that is asleep, not sharing, or doesn't trust this device looks the same
+from here, and the app says so.
+
+Upgrading from a build with its own node: remove the old "FIPS VNC" trust from
+the far Mac's FIPS Node. The old build's node key is left in the Keychain.
+
+## What it does when the line drops
+
+A session that was up is dialed again up to 5 times (after 1, 2, 4, 8 and 15 s),
+each time over a new route from FIPS Node, checked again before a login leaves.
+In the background (phone lock) it waits and goes on when the app is back; there,
+and after a network change, it asks the Mac for one pixel to find a dead line.
+A saved password is read from the Keychain for each try. Without one, the Mac's
+prompt asks you again: a typed password is never kept. A refused login is never
+sent again by itself. Cancel stops everything.
+
+## Copy and paste
+
+Off by default, plain text only. When on: text copied on the Mac lands on this
+device's clipboard, and this device's text goes to the Mac only when you tap
+Send. Screen Sharing's clipboard is Latin-1; text it can't carry is refused, not
+changed.
 
 ## Layout
 
-- `core/`: Rust crate `fipsvnc` (lib + C ABI `include/fipsvnc.h`).
-  Depends by path on `fipsnode` from
-  [fips-apple](https://github.com/btcforplebs/fips-apple), checked out next
-  to this repo as `../../fips-apple-tal-vncdep` (see `core/Cargo.toml`; run
-  `rust/engine/fetch.sh` there first). It was built and tested against an
-  earlier fips-apple commit than the public one (engine PIN 39093adc). `build_apple.sh` makes
-  `core/build/FipsVNCCore.xcframework` (macOS, iOS, iOS sim arm64).
-  - `fips-vnc-host <key-file> <allowed-npub>...`: test rig. Serves
-    127.0.0.1:5900 (or `FIPSVNC_TO`) on the mesh at :5900, to the allowed
-    npubs only. Strangers' SYNs are dropped before the TCP stack.
-  - `fips-vnc-probe <key-file> <host-npub>`: dials the host and prints the
-    RFB version and security types.
 - `apple/`: xcodegen project, one shared SwiftUI app for iPhone, iPad and Mac
-  (`Shared/`, `iOS/`, `Mac/`) on RoyalVNCKit 090b96e. Saved Macs, Keychain
-  node key and passwords, "Use FIPS Node" switch (fd00 route through FIPS
-  Node's tunnel), iOS screen with pinch/two-finger pan, tap = click,
-  two-finger tap = right click, drag, keyboard + key bar (esc, tab, ⌃⌥⌘,
-  arrows). Mac: `FIPS VNC --probe <npub>` is the headless check
-  (`FIPSVNC_KEY` file key, `FIPSVNC_USER`/`FIPSVNC_PASS`,
-  `FIPSVNC_ROUTE=fipsNode`).
-- `tools/test_screen.py`: a no-login RFB stand-in for tests (drawn desktop,
-  logs clicks). Never a real Mac.
+  (`Shared/`, `iOS/`, `Mac/`). iOS screen with pinch/two-finger pan, tap =
+  click, two-finger tap = right click, drag, keyboard + key bar (esc, tab, ⌃⌥⌘,
+  arrows). Mac, Debug: `FIPS VNC --probe <npub>` is the headless check
+  (`FIPSVNC_USER`/`FIPSVNC_PASS`).
+- `tools/fetch_royalvnc.sh`: RoyalVNCKit (MIT) at a pinned revision, with
+  `tools/royalvnc.patch`.
+- `tools/test_screen.py`: a stand-in screen (RFB, any password). Never a real Mac.
+- `tools/test_bridge.py`: a stand-in for FIPS Node's bridge, on 127.0.0.1.
 
-Test hooks are Debug-only (compiled out of Release): launch args `-fipsvnc.seed "Name|npub"`,
-`-fipsvnc.autoconnect YES`, the Mac's `--probe`, and `FIPSVNC_KEY`.
+Debug-only launch args: `-fipsvnc.seed "Name|npub"`, `-fipsvnc.autoconnect YES`,
+`-fipsvnc.bridgePort <port>`.
 
-Safety: a forward's 127.0.0.1 port takes one connection within 10 s, then
-closes (any local app can reach loopback); it also closes on disconnect.
-The Mac app runs in App Sandbox (network + Bluetooth only). The node key is
-made only when the Keychain has none; any other Keychain error stops the
-connect instead of minting a new npub. Unit tests: `cargo test --lib` in
-`core/`, `xcodebuild -scheme FipsVNCTests test` in `apple/`.
+## Build and test
 
-## Build
-
-    core/build_apple.sh
-    cd apple && xcodegen && xcodebuild -scheme FipsVNC-Mac build
+    tools/fetch_royalvnc.sh
+    cd apple && xcodegen
+    xcodebuild -scheme FipsVNCTests -destination 'platform=macOS' test
+    xcodebuild -scheme FipsVNC-Mac build
     xcodebuild -scheme FipsVNC-iOS -sdk iphonesimulator build
 
-## Proven 2026-12-12
+The tests run whole sessions through the two stand-ins.
 
-    probe -> host -> this Mac's Screen Sharing: "RFB 003.889", types [30, 33, 36, 35]
-    stranger npub: SYNs dropped at the gate (never connects)
-    Mac app (own node) -> rig -> test screen: connected 1280x800
-    iPhone 17 Pro + iPad Pro 13 sims (own node) -> rig -> test screen: picture drawn
-    Keychain node key: same npub across relaunches (iPhone sim)
+## Safety
 
-Not proven: tap/drag/keys reaching the far side (no tap tooling here),
-"Use FIPS Node" live (through this Mac's FIPS DNS app: "Network is
-unreachable"), a real Mac login (needs Logen's password).
+- The Mac's npub checksum and `fd…` address are worked out in Swift
+  (`MeshName.swift`, the same rule as fips-core); the app links no FIPS engine.
+- A stream's 127.0.0.1 port takes one connection within 10 s, then closes; it
+  also closes on disconnect.
+- The Mac app runs in App Sandbox (outgoing network only).
+- **Known limit:** on iPhone and iPad the app can't tell FIPS Node from another
+  app on the same device that answers on 127.0.0.1:4240 while FIPS Node is off.
+  Such an app could receive the Mac login. Bridge v2 `hello`, where the node
+  signs with its key, could close this; it isn't used yet.
+
+## Not proven yet
+
+A login to a real Mac, live FIPS Node, clicks, drags and keys on a real Mac,
+reconnecting after a real phone lock or network change, and whether macOS
+Screen Sharing passes copied text to and from this app.

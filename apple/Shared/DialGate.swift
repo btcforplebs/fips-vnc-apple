@@ -12,6 +12,9 @@ struct DialGate {
         return current
     }
 
+    /// The dial goes on under a new ticket, so timers on the old one lapse.
+    mutating func renew() -> UInt64 { begin() }
+
     /// Retire whatever dial is in flight.
     mutating func cancel() {
         live = false
