@@ -3,7 +3,8 @@ import SwiftUI
 /// The setup steps. `failed` marks one only when the app knows it's that one.
 struct SetupSteps: View {
     var failed: SetupStep?
-    /// This device's FIPS Node npub, when FIPS Node is on.
+    /// This device's FIPS Node npub, once the user pasted it. Never one an app
+    /// only claims: copied from here, it would pass the compare.
     var npub: String?
     @State private var copied = false
 
@@ -33,30 +34,27 @@ struct SetupSteps: View {
             }
             .font(.footnote.weight(.semibold)).foregroundStyle(Theme.cyan).macPlainButton().frame(minHeight: 32)
         } else {
-            Quiet("Turn on FIPS Node here to see it.")
+            Quiet("Copy it from FIPS Node's Home on this device.")
         }
     }
 }
 
-/// Once per FIPS Node: the user compares its npub, so an app posing as FIPS
-/// Node never gets a login.
+/// Once per FIPS Node: the user copies its npub there and pastes it here, so an
+/// app posing as FIPS Node never gets a login. The npub that answered isn't
+/// shown: copied from here, it would match itself.
 struct NodeCheck: View {
     @EnvironmentObject var session: Session
-    let npub: String
 
     /// As FIPS Node's Home shortens it.
     static func short(_ n: String) -> String { "\(n.prefix(10))…\(n.suffix(6))" }
 
     var body: some View {
         Panel("Compare FIPS Node's npub") {
-            Quiet("Open FIPS Node. Its Home must show this npub under Address. Compare it once; FIPS VNC remembers it. Nothing has been sent yet.")
-            Text(Self.short(npub)).font(.body.monospaced().weight(.semibold)).foregroundStyle(Theme.textPrimary)
-            Text(npub).font(.caption.monospaced()).foregroundStyle(Theme.textSecondary).textSelection(.enabled)
-            PrimaryButton(title: "It's the same") { session.confirmNode(matches: true) }
-            Button { session.confirmNode(matches: false) } label: {
-                Text("It's different").foregroundStyle(Theme.amber).frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+            Quiet("Open FIPS Node and tap Copy next to its address on Home. Then come back and tap Paste. FIPS VNC checks every character once, and remembers it. Nothing has been sent yet.")
+            if let why = session.pasteProblem {
+                Text(why).font(.footnote).foregroundStyle(Theme.amber).fixedSize(horizontal: false, vertical: true)
             }
-            .macPlainButton()
+            PrimaryButton(title: "Paste") { session.pasteNodeNpub() }
         }
     }
 }

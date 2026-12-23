@@ -23,21 +23,26 @@ the contract's v1 `status` and `stream` and v2 `hello` requests.
 Any app on the device can also answer on that port while FIPS Node is off, so
 FIPS Node proves its key first (`NodeProof.swift`), on iPhone, iPad and Mac:
 
-- The first time, FIPS VNC shows the npub that signed the `hello` and you compare
-  it with the one on FIPS Node's Home. It's then kept in the Keychain.
+- The first time, you tap Copy on FIPS Node's Home and Paste in FIPS VNC. The app
+  checks every character against the npub that signed the `hello` (only spaces and
+  line breaks around the pasted text are ignored), then keeps it in the Keychain. It
+  reads the clipboard only when you tap Paste. A different npub stops there and
+  sends nothing. Keys compared by eye in build 2 must be pasted once.
+- FIPS VNC shows or copies this device's npub only after that, so it can't offer a
+  stand-in's npub to paste.
 - Every connection asks `hello`, opens the route, and asks `hello` again just
   before the login leaves. Both must be signed by that key and name the same run
   of the node; otherwise nothing is sent.
 - Another key is never taken by itself. If you set FIPS Node up again, tap Forget
-  under FIPS Node and compare the new npub.
+  under FIPS Node and paste the new npub.
 
 ## Set up a Mac
 
 1. On this device: install FIPS Node and turn it on.
 2. On the Mac: System Settings › General › Sharing › Screen Sharing on, the Mac
    awake, FIPS Node on.
-3. In FIPS Node on the Mac, under Peers, add this device's FIPS Node npub (FIPS
-   VNC shows it with a Copy button).
+3. In FIPS Node on the Mac, under Peers, add this device's FIPS Node npub (Copy on
+   FIPS Node's Home here).
 4. In FIPS VNC: Add a Mac with the Mac's FIPS npub, then log in with your Mac
    user name and password.
 
@@ -101,9 +106,8 @@ The tests run whole sessions through the two stand-ins.
   other. The app holds the port until the session ends, so no other app can take
   the number while a login may go there.
 - The Mac app runs in App Sandbox (outgoing network only).
-- The FIPS Node key you compared once must sign before any login leaves (above).
-  An npub you wave through without comparing protects nothing. The node's run
-  number isn't part of its signature.
+- The FIPS Node key you pasted once must sign before any login leaves (above).
+  The node's run number isn't part of its signature.
 
 ## Not proven yet
 

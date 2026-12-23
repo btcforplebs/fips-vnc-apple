@@ -18,7 +18,7 @@ protocol FrameSink: AnyObject {
 final class Session: NSObject, ObservableObject {
     enum Phase: Equatable {
         case idle, starting, dialing, asking(String), connected(String)
-        /// First time: the user compares FIPS Node's npub with this one.
+        /// First time: the user pastes the npub FIPS Node shows. It must be this one.
         case confirmNode(String)
         /// Never got a picture.
         case failed(Trouble)
@@ -58,7 +58,7 @@ final class Session: NSObject, ObservableObject {
         var probeLimit: TimeInterval = 15
         /// A saved password. Read each time it's needed, never held.
         var saved: (String) -> String? = { KeyStore.read($0, service: KeyStore.passwordService) }
-        /// The FIPS Node key the user compared.
+        /// The FIPS Node key the user pasted.
         var nodePin: () -> KeyStore.Lookup = { NodePin.read() }
         var savePin: (String) -> Bool = { NodePin.save($0) }
         var copyPaste: () -> Bool = { CopyPaste.isOn }
@@ -71,6 +71,8 @@ final class Session: NSObject, ObservableObject {
     @Published private(set) var macName = ""
     /// One line about the last copy or paste.
     @Published var notice: String?
+    /// Why the last paste on the compare screen wasn't an npub.
+    @Published private(set) var pasteProblem: String?
     weak var sink: FrameSink?
     var onPhase: ((Phase) -> Void)?
 
@@ -219,15 +221,21 @@ final class Session: NSObject, ObservableObject {
         case .missing:
             guard framebuffer == nil else { throw NodeProof.forgotten }
             _ = dial.renew()   // the user may take their time
+            pasteProblem = nil
             set(.confirmNode(h.node))
             return false
         }
     }
 
-    /// The user compared the npub with the one FIPS Node shows.
-    func confirmNode(matches: Bool) {
+    /// The user tapped Paste: compare the npub they copied in FIPS Node with the
+    /// one that answered. The only place this reads the clipboard.
+    func pasteNodeNpub() {
         guard case .confirmNode(let npub) = phase else { return }
-        guard matches else { return drop(NodeProof.different) }
+        switch NodeProof.pasted(clipboard.text, is: npub) {
+        case .same: break
+        case .different: return drop(NodeProof.different)
+        case .notAnNpub(let why): pasteProblem = why; return
+        }
         guard rig.savePin(npub) else { return drop(NodeProof.unsaved) }
         start(password: password)   // from the top, with that key only
     }
@@ -582,7 +590,7 @@ extension Session.Phase {
         case .idle: ""
         case .starting: "Checking FIPS Node…"
         case .dialing: "Dialing the Mac through FIPS Node…"
-        case .confirmNode: "Compare FIPS Node's npub to go on."
+        case .confirmNode: "Paste FIPS Node's npub to go on."
         case .asking(let k): "The Mac asked for its \(k)."
         case .connected(let s): "Connected, \(s)"
         case .failed(let t), .lost(let t): t.message

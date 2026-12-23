@@ -29,7 +29,13 @@ final class SessionTests: XCTestCase {
         func stop() { if p.isRunning { p.terminate(); p.waitUntilExit() } }
     }
 
-    final class FakeClipboard: TextClipboard { var text: String? }
+    final class FakeClipboard: TextClipboard {
+        var reads = 0, held: String?
+        var text: String? {
+            get { reads += 1; return held }
+            set { held = newValue }
+        }
+    }
 
     var screen: Tool!, bridge: Tool!, session: Session!
     let clipboard = FakeClipboard()
@@ -140,8 +146,9 @@ final class SessionTests: XCTestCase {
         XCTAssertNil(session.connection)
     }
 
-    func testTheFirstTimeTheUserComparesTheNpub() async throws {
+    func testTheFirstTimeTheUserPastesTheNpub() async throws {
         pin = .missing
+        clipboard.text = " \n\(Self.node)\r\n"
         try await rig(["--ask-password"], dialLimit: 2)
         session.connect(name: "Test", npub: Self.npub, user: "me", password: "typed", route: .fipsNodeStream)
         try await until("asked to compare") { self.session.phase == .confirmNode(Self.node) }
@@ -149,7 +156,9 @@ final class SessionTests: XCTestCase {
         XCTAssertTrue(isConfirming, "comparing has no time limit")
         XCTAssertEqual(streams, 0, "nothing is opened before the user compared")
         XCTAssertEqual(pin, .missing)
-        session.confirmNode(matches: true)
+        XCTAssertEqual(clipboard.reads, 0, "the clipboard is read only when the user taps Paste")
+        session.pasteNodeNpub()
+        XCTAssertEqual(clipboard.reads, 1)
         try await until("connected") { self.session.isConnected }
         XCTAssertEqual(pin, .found(Self.node))
         XCTAssertEqual(screen.count("login"), 1)
@@ -160,10 +169,34 @@ final class SessionTests: XCTestCase {
         try await rig(["--ask-password"])
         session.connect(name: "Test", npub: Self.npub, user: "me", password: "typed", route: .fipsNodeStream)
         try await until("asked to compare") { self.isConfirming }
-        session.confirmNode(matches: false)
+        clipboard.text = Self.npub
+        session.pasteNodeNpub()
         XCTAssertEqual(session.phase, .failed(NodeProof.different))
         XCTAssertEqual(pin, .missing)
+        try await Task.sleep(for: .seconds(1))
         XCTAssertEqual(streams, 0)
+        XCTAssertEqual(screen.count("client"), 0)
+    }
+
+    /// Nothing copied, or something else: say so and stay, so the user can go
+    /// and copy it.
+    func testSomethingElsePastedKeepsAsking() async throws {
+        pin = .missing
+        try await rig(["--ask-password"])
+        session.connect(name: "Test", npub: Self.npub, user: "me", password: "typed", route: .fipsNodeStream)
+        try await until("asked to compare") { self.isConfirming }
+        XCTAssertNil(session.pasteProblem)
+        for t in [nil, "hunter2"] {
+            clipboard.text = t
+            session.pasteNodeNpub()
+            XCTAssertTrue(isConfirming)
+            XCTAssertNotNil(session.pasteProblem)
+        }
+        XCTAssertEqual(pin, .missing)
+        XCTAssertEqual(streams, 0)
+        clipboard.text = Self.node
+        session.pasteNodeNpub()
+        try await until("connected") { self.session.isConnected }
     }
 
     func testCancelWhileComparing() async throws {
@@ -172,7 +205,9 @@ final class SessionTests: XCTestCase {
         session.connect(name: "Test", npub: Self.npub, user: "me", password: "typed", route: .fipsNodeStream)
         try await until("asked to compare") { self.isConfirming }
         session.disconnect()
-        session.confirmNode(matches: true)
+        clipboard.text = Self.node
+        session.pasteNodeNpub()
+        XCTAssertEqual(clipboard.reads, 0)
         try await Task.sleep(for: .seconds(1))
         XCTAssertEqual(session.phase, .idle)
         XCTAssertEqual(pin, .missing)
