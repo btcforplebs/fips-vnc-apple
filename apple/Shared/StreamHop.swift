@@ -12,8 +12,8 @@ import Darwin
 /// else and the session stops before RoyalVNCKit sends a byte.
 ///
 /// RoyalVNCKit dials a host and port itself (it has no way to take our
-/// socket), so the checked socket is spliced to a one-shot loopback port of
-/// ours.
+/// socket), so the checked socket is spliced to a loopback port of ours that
+/// takes one connection and stays ours until the session ends.
 enum StreamHop {
     struct Offer: Equatable {
         let local: UInt16
@@ -131,10 +131,12 @@ enum StreamHop {
         return nil
     }
 
-    /// A one-shot 127.0.0.1 port spliced to `upstream` (which it owns): the
-    /// first loopback connection within `acceptWait` gets it, then the port
-    /// closes. `cancel()` closes the port at once (or ends the splice), so a
-    /// disconnect never leaves a loopback port open (Tron M1).
+    /// A 127.0.0.1 port spliced to `upstream` (which it owns) for its first
+    /// connection within `acceptWait`. Any other connection is closed at once.
+    /// The port stays bound until `cancel()`, even after the splice ended:
+    /// were it given up earlier, another app could take the same number and
+    /// receive the login RoyalVNCKit sends there. `cancel()` closes everything
+    /// at once, so a disconnect never leaves a loopback port open (Tron M1).
     final class Forward {
         let port: UInt16
         private let lock = NSLock()
@@ -154,23 +156,60 @@ enum StreamHop {
         }
 
         private func run(_ l: Int32) {
-            var pfd = [pollfd(fd: l, events: Int16(POLLIN), revents: 0), pollfd(fd: wakeR, events: Int16(POLLIN), revents: 0)]
-            let ready = poll(&pfd, 2, Int32(StreamHop.acceptWait * 1000)) > 0 && pfd[0].revents & Int16(POLLIN) != 0
-            lock.lock()
-            let c = (ready && !cancelled) ? accept(l, nil, nil) : -1
-            close(l)
-            if c >= 0 { conn = c }
-            lock.unlock()
-            if c >= 0 {
-                var one: Int32 = 1
-                setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-                StreamHop.splice(c, upstream, close: false) { [self] in endFar() }
+            let spliced = DispatchGroup()
+            let end = DispatchTime.now() + StreamHop.acceptWait
+            var waiting = true   // for the one connection
+            var errors = 0
+            while true {
+                var ms: Int32 = -1
+                if waiting {
+                    let now = DispatchTime.now()
+                    ms = now < end ? Int32((end.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000) + 1 : 0
+                }
+                var pfd = [pollfd(fd: l, events: Int16(POLLIN), revents: 0), pollfd(fd: wakeR, events: Int16(POLLIN), revents: 0)]
+                let n = poll(&pfd, 2, ms)
+                if pfd[1].revents != 0 { break }   // cancelled
+                if n == 0 { waiting = false; endFar(); continue }   // nobody came: no login may use it now
+                guard n > 0 else { if errno == EINTR { continue }; break }
+                let c = accept(l, nil, nil)
+                guard c >= 0 else {
+                    if errno == EAGAIN || errno == EINTR { continue }
+                    // iOS can take a stopped app's sockets away. Without the
+                    // port, nothing may use this route any more.
+                    errors += 1
+                    if errors > 20 { break }
+                    usleep(10_000)
+                    continue
+                }
+                errors = 0
+                guard waiting else { close(c); continue }
+                waiting = false
+                take(c, spliced)
             }
+            close(l)
             lock.lock()
-            if c >= 0 { close(c) }
+            if conn >= 0 { shutdown(conn, SHUT_RDWR) }
+            shutdown(upstream, SHUT_RDWR)
+            lock.unlock()
+            spliced.wait()
+            endFar()
+            lock.lock()
+            if conn >= 0 { close(conn) }
             close(upstream); close(wakeR); close(wakeW)
             conn = -1; live = false
             lock.unlock()
+        }
+
+        private func take(_ c: Int32, _ spliced: DispatchGroup) {
+            var one: Int32 = 1
+            setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            _ = fcntl(c, F_SETFL, fcntl(c, F_GETFL) & ~O_NONBLOCK)   // the listener's flag carries over
+            lock.lock(); conn = c; lock.unlock()
+            spliced.enter()
+            Thread.detachNewThread { [self] in
+                StreamHop.splice(c, upstream, close: false) { [self] in endFar() }
+                spliced.leave()
+            }
         }
 
         /// Close the port now; a splice already running ends too.
@@ -180,7 +219,8 @@ enum StreamHop {
             cancelled = true
             var b: UInt8 = 1
             _ = write(wakeW, &b, 1)
-            if conn >= 0 { shutdown(conn, SHUT_RDWR); shutdown(upstream, SHUT_RDWR) }
+            if conn >= 0 { shutdown(conn, SHUT_RDWR) }
+            shutdown(upstream, SHUT_RDWR)
         }
 
         private func endFar() {
@@ -217,11 +257,12 @@ enum StreamHop {
         var len = socklen_t(MemoryLayout<sockaddr_in>.size)
         let bound = withUnsafeMutablePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(l, $0, len) == 0 && listen(l, 1) == 0 && getsockname(l, $0, &len) == 0
+                bind(l, $0, len) == 0 && listen(l, 4) == 0 && getsockname(l, $0, &len) == 0
             }
         }
         var wake: [Int32] = [-1, -1]
-        guard bound, pipe(&wake) == 0 else { close(l); close(upstream); throw refused("No local port.") }
+        // A caller gone between poll and accept must not block the loop.
+        guard bound, fcntl(l, F_SETFL, O_NONBLOCK) == 0, pipe(&wake) == 0 else { close(l); close(upstream); throw refused("No local port.") }
         return Forward(port: UInt16(bigEndian: addr.sin_port), listener: l, upstream: upstream, wake: (wake[0], wake[1]))
     }
 

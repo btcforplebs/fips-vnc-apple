@@ -84,8 +84,9 @@ The tests run whole sessions through the two stand-ins.
 
 - The Mac's npub checksum and `fd…` address are worked out in Swift
   (`MeshName.swift`, the same rule as fips-core); the app links no FIPS engine.
-- A stream's 127.0.0.1 port takes one connection within 10 s, then closes; it
-  also closes on disconnect.
+- A stream's 127.0.0.1 port takes one connection within 10 s and drops any
+  other. The app holds the port until the session ends, so no other app can take
+  the number while a login may go there.
 - The Mac app runs in App Sandbox (outgoing network only).
 - **Known limit:** on iPhone and iPad the app can't tell FIPS Node from another
   app on the same device that answers on 127.0.0.1:4240 while FIPS Node is off.
