@@ -77,22 +77,27 @@ enum StreamHop {
         let n = MeshName.clean(npub)
         // Only a real npub reaches the request text.
         guard MeshName.key(npub: n) != nil else { throw refused("That isn't a valid npub. Check it under Edit.") }
-        let req = [UInt8](request(npub: n, port: port))
+        guard let reply = askBridge(request(npub: n, port: port), timeout: timeout, bridge: bridge) else { throw notOn }
+        return try parseOffer(reply, npub: n, port: port)
+    }
+
+    /// One datagram to the bridge and its answer, or nil for none.
+    static func askBridge(_ request: Data, timeout: TimeInterval, bridge: UInt16) -> Data? {
+        let req = [UInt8](request)
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
-        guard fd >= 0 else { throw refused("No socket for FIPS Node's bridge.") }
+        guard fd >= 0 else { return nil }
         defer { close(fd) }
-        var tv = timeval(tv_sec: Int(timeout), tv_usec: 0)
+        var tv = timeval(tv_sec: Int(timeout), tv_usec: Int32((timeout - floor(timeout)) * 1_000_000))
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         var addr = loopback(bridge)
         // connect(): only the bridge's own address and port can answer.
         let ok = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 }
         }
-        guard ok, send(fd, req, req.count, 0) == req.count else { throw notOn }
-        var buf = [UInt8](repeating: 0, count: 2048)
+        guard ok, send(fd, req, req.count, 0) == req.count else { return nil }
+        var buf = [UInt8](repeating: 0, count: 9216)
         let got = recv(fd, &buf, buf.count, 0)
-        guard got > 0 else { throw notOn }
-        return try parseOffer(Data(buf[..<got]), npub: n, port: port)
+        return got > 0 ? Data(buf[..<got]) : nil
     }
 
     /// Connect to the offer's port, send the token, check the proof. The

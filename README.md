@@ -17,9 +17,19 @@ Sharing's Apple Remote Desktop login.
   `RouteGuard` checking the kernel really routes it through FIPS Node's
   tunnel before the login leaves (`FipsNodeRoute.swift`).
 
-The bridge is v1, with no pairing: any app on the device may use FIPS Node, and
-FIPS Node dropped its pairing. FIPS VNC sends only the contract's v1 `status`
-and `stream` requests.
+There is no pairing: any app on the device may use FIPS Node. FIPS VNC sends only
+the contract's v1 `status` and `stream` and v2 `hello` requests.
+
+Any app on the device can also answer on that port while FIPS Node is off, so
+FIPS Node proves its key first (`NodeProof.swift`), on iPhone, iPad and Mac:
+
+- The first time, FIPS VNC shows the npub that signed the `hello` and you compare
+  it with the one on FIPS Node's Home. It's then kept in the Keychain.
+- Every connection asks `hello`, opens the route, and asks `hello` again just
+  before the login leaves. Both must be signed by that key and name the same run
+  of the node; otherwise nothing is sent.
+- Another key is never taken by itself. If you set FIPS Node up again, tap Forget
+  under FIPS Node and compare the new npub.
 
 ## Set up a Mac
 
@@ -64,6 +74,8 @@ changed.
   (`FIPSVNC_USER`/`FIPSVNC_PASS`).
 - `tools/fetch_royalvnc.sh`: RoyalVNCKit (MIT) at a pinned revision, with
   `tools/royalvnc.patch`.
+- `tools/fetch_secp256k1.sh`: bitcoin-core's libsecp256k1 (MIT) at a pinned
+  revision, to check FIPS Node's signature.
 - `tools/test_screen.py`: a stand-in screen (RFB, any password). Never a real Mac.
 - `tools/test_bridge.py`: a stand-in for FIPS Node's bridge, on 127.0.0.1.
 
@@ -73,6 +85,7 @@ Debug-only launch args: `-fipsvnc.seed "Name|npub"`, `-fipsvnc.autoconnect YES`,
 ## Build and test
 
     tools/fetch_royalvnc.sh
+    tools/fetch_secp256k1.sh
     cd apple && xcodegen
     xcodebuild -scheme FipsVNCTests -destination 'platform=macOS' test
     xcodebuild -scheme FipsVNC-Mac build
@@ -88,13 +101,12 @@ The tests run whole sessions through the two stand-ins.
   other. The app holds the port until the session ends, so no other app can take
   the number while a login may go there.
 - The Mac app runs in App Sandbox (outgoing network only).
-- **Known limit:** on iPhone and iPad the app can't tell FIPS Node from another
-  app on the same device that answers on 127.0.0.1:4240 while FIPS Node is off.
-  Such an app could receive the Mac login. Bridge v2 `hello`, where the node
-  signs with its key, could close this; it isn't used yet.
+- The FIPS Node key you compared once must sign before any login leaves (above).
+  An npub you wave through without comparing protects nothing. The node's run
+  number isn't part of its signature.
 
 ## Not proven yet
 
-A login to a real Mac, live FIPS Node, clicks, drags and keys on a real Mac,
+A login to a real Mac, live FIPS Node and its `hello`, clicks, drags and keys on a real Mac,
 reconnecting after a real phone lock or network change, and whether macOS
 Screen Sharing passes copied text to and from this app.

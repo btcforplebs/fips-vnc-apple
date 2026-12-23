@@ -28,7 +28,7 @@ enum Probe {
             s.onPhase = { p in
                 print("phase \(p)")
                 switch p {
-                case .failed, .lost, .closed: exit(0)
+                case .failed, .lost, .closed, .confirmNode: exit(0)
                 case .connected: DispatchQueue.main.asyncAfter(deadline: .now() + 2) { exit(0) }
                 default: break
                 }

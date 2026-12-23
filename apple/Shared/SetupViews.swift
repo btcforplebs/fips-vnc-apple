@@ -38,6 +38,29 @@ struct SetupSteps: View {
     }
 }
 
+/// Once per FIPS Node: the user compares its npub, so an app posing as FIPS
+/// Node never gets a login.
+struct NodeCheck: View {
+    @EnvironmentObject var session: Session
+    let npub: String
+
+    /// As FIPS Node's Home shortens it.
+    static func short(_ n: String) -> String { "\(n.prefix(10))…\(n.suffix(6))" }
+
+    var body: some View {
+        Panel("Compare FIPS Node's npub") {
+            Quiet("Open FIPS Node. Its Home must show this npub under Address. Compare it once; FIPS VNC remembers it. Nothing has been sent yet.")
+            Text(Self.short(npub)).font(.body.monospaced().weight(.semibold)).foregroundStyle(Theme.textPrimary)
+            Text(npub).font(.caption.monospaced()).foregroundStyle(Theme.textSecondary).textSelection(.enabled)
+            PrimaryButton(title: "It's the same") { session.confirmNode(matches: true) }
+            Button { session.confirmNode(matches: false) } label: {
+                Text("It's different").foregroundStyle(Theme.amber).frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+            }
+            .macPlainButton()
+        }
+    }
+}
+
 /// Over the last picture while a dropped session comes back, or can't.
 struct ReconnectCard: View {
     @EnvironmentObject var session: Session
@@ -86,7 +109,7 @@ struct ReconnectCard: View {
     }
 }
 
-/// The licences RoyalVNCKit and CryptoSwift ask an app to carry.
+/// The licences RoyalVNCKit, CryptoSwift and libsecp256k1 ask an app to carry.
 struct LicencesSheet: View {
     @Environment(\.dismiss) private var dismiss
     private static let text = Bundle.main.url(forResource: "Licences", withExtension: "txt")

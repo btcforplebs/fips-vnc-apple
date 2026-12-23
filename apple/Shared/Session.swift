@@ -18,6 +18,8 @@ protocol FrameSink: AnyObject {
 final class Session: NSObject, ObservableObject {
     enum Phase: Equatable {
         case idle, starting, dialing, asking(String), connected(String)
+        /// First time: the user compares FIPS Node's npub with this one.
+        case confirmNode(String)
         /// Never got a picture.
         case failed(Trouble)
         /// Was up; waiting for (or making) try `n` of `of`.
@@ -56,6 +58,9 @@ final class Session: NSObject, ObservableObject {
         var probeLimit: TimeInterval = 15
         /// A saved password. Read each time it's needed, never held.
         var saved: (String) -> String? = { KeyStore.read($0, service: KeyStore.passwordService) }
+        /// The FIPS Node key the user compared.
+        var nodePin: () -> KeyStore.Lookup = { NodePin.read() }
+        var savePin: (String) -> Bool = { NodePin.save($0) }
         var copyPaste: () -> Bool = { CopyPaste.isOn }
         var clipboard: TextClipboard?
     }
@@ -83,6 +88,10 @@ final class Session: NSObject, ObservableObject {
     private var streamForward: StreamHop.Forward?
     /// FIPS Node route only: re-run before the login leaves (audit S3).
     private var routeCheck: (() throws -> Void)?
+    /// Who answered as FIPS Node before this attempt's route was opened, and
+    /// whether it was still the same node just before anything typed could leave.
+    private var nodeHello: NodeProof.Hello?
+    private var nodeProven = false
     /// The dial in flight; Cancel retires it before it can log in.
     private var dial = DialGate()
 
@@ -112,7 +121,7 @@ final class Session: NSObject, ObservableObject {
 
     var isBusy: Bool {
         switch phase {
-        case .starting, .dialing, .asking, .reconnecting, .needsPassword: true
+        case .starting, .dialing, .asking, .confirmNode, .reconnecting, .needsPassword: true
         default: false
         }
     }
@@ -155,6 +164,8 @@ final class Session: NSObject, ObservableObject {
         guard let target else { return }
         self.password = password
         routeCheck = nil
+        nodeHello = nil
+        nodeProven = false
         loginSent = false
         upSince = nil
         if framebuffer == nil { set(.starting) } else { set(.reconnecting(n: max(tries.used, 1), of: Reconnect.limit)) }
@@ -163,11 +174,14 @@ final class Session: NSObject, ObservableObject {
         watch(ticket)
         Task.detached { [weak self] in
             do {
+                let hello = try NodeProof.hello(bridge: bridge)
+                guard try await self?.knows(hello, ticket) == true else { return }
                 let host: String
                 let port: UInt16
                 switch target.route {
                 case .fipsNode:
-                    guard case .on(_, let own) = FipsNodeRoute.state(bridge: bridge) else { throw StreamHop.notOn }
+                    guard case .on(let npub, let own) = FipsNodeRoute.state(bridge: bridge) else { throw StreamHop.notOn }
+                    guard npub == hello.node else { throw NodeProof.changed }
                     await self?.dialing(ticket)
                     host = try FipsNodeRoute.prepare(npub: target.npub)
                     port = 5900
@@ -188,6 +202,45 @@ final class Session: NSObject, ObservableObject {
                 await self?.dialFailed(error, ticket)
             }
         }
+    }
+
+    // MARK: Is it FIPS Node?
+
+    /// Whether the dial may go on with the node that answered: only the one
+    /// the user compared. The first time, stop here and ask.
+    private func knows(_ h: NodeProof.Hello, _ t: UInt64) throws -> Bool {
+        guard dial.admits(t) else { return false }
+        switch rig.nodePin() {
+        case .found(h.node):
+            nodeHello = h
+            return true
+        case .found: throw NodeProof.changed
+        case .failed: throw NodeProof.unreadable   // never taken for a first time
+        case .missing:
+            guard framebuffer == nil else { throw NodeProof.forgotten }
+            _ = dial.renew()   // the user may take their time
+            set(.confirmNode(h.node))
+            return false
+        }
+    }
+
+    /// The user compared the npub with the one FIPS Node shows.
+    func confirmNode(matches: Bool) {
+        guard case .confirmNode(let npub) = phase else { return }
+        guard matches else { return drop(NodeProof.different) }
+        guard rig.savePin(npub) else { return drop(NodeProof.unsaved) }
+        start(password: password)   // from the top, with that key only
+    }
+
+    /// Just before a login (or, without one, before keys and clicks): the same
+    /// node, still in the same run, so the route in between came from it.
+    /// The caller checks afterwards that this attempt is still the current one.
+    private func proveNode() async throws {
+        guard let first = nodeHello else { throw NodeProof.unclear }
+        let bridge = rig.bridge
+        let now = try await Task.detached { try NodeProof.hello(bridge: bridge) }.value
+        guard now.node == first.node else { throw NodeProof.changed }
+        guard now.run == first.run else { throw NodeProof.restarted }
     }
 
     /// Give up on a dial that hangs. A login prompt the user is typing into
@@ -289,6 +342,8 @@ final class Session: NSObject, ObservableObject {
         streamForward?.cancel()
         streamForward = nil
         routeCheck = nil
+        nodeHello = nil
+        nodeProven = false
         pathMonitor?.cancel()
         pathMonitor = nil
     }
@@ -377,8 +432,27 @@ final class Session: NSObject, ObservableObject {
         do { try checkRoute() } catch { return drop(Trouble.from(error, loginSent: false)) }
         prompt = nil
         set(.asking("login"))
-        hand(password, requiresUser: p.requiresUser, to: p.answer)
         watch(dial.renew())
+        proveThenHand(password, requiresUser: p.requiresUser, to: p.answer)
+    }
+
+    /// The only way a login leaves: FIPS Node proves itself once more, then the
+    /// route is checked again, with nothing in between.
+    private func proveThenHand(_ password: String, requiresUser: Bool, to answer: @escaping ((any VNCCredential)?) -> Void) {
+        let c = connection
+        Task {
+            do {
+                try await proveNode()
+                guard let c, c === connection else { return answer(nil) }   // cancelled
+                try checkRoute()
+            } catch {
+                answer(nil)
+                if let c, c === connection { drop(Trouble.from(error, loginSent: false)) }
+                return
+            }
+            nodeProven = true
+            hand(password, requiresUser: requiresUser, to: answer)
+        }
     }
 
     private func hand(_ password: String, requiresUser: Bool, to answer: ((any VNCCredential)?) -> Void) {
@@ -439,7 +513,7 @@ extension Session: VNCConnectionDelegate {
             self.password = ""
             if !password.isEmpty {
                 if self.framebuffer == nil { self.set(.asking(kind)) }
-                self.hand(password, requiresUser: authenticationType.requiresUsername, to: completion)
+                self.proveThenHand(password, requiresUser: authenticationType.requiresUsername, to: completion)
             } else if self.framebuffer != nil {
                 self.prompt = (authenticationType.requiresUsername, completion)
                 self.set(.needsPassword(kind))
@@ -456,7 +530,15 @@ extension Session: VNCConnectionDelegate {
             guard connection === self.connection else { return }
             // A no-login server never asks for credentials; check before keys
             // and clicks can flow (Tron L2).
-            do { try self.checkRoute() } catch {
+            do {
+                if !self.nodeProven {
+                    try await self.proveNode()
+                    guard connection === self.connection else { return }
+                    self.nodeProven = true
+                }
+                try self.checkRoute()
+            } catch {
+                guard connection === self.connection else { return }
                 return self.drop(Trouble.from(error, loginSent: self.loginSent))
             }
             self.password = ""
@@ -500,6 +582,7 @@ extension Session.Phase {
         case .idle: ""
         case .starting: "Checking FIPS Node…"
         case .dialing: "Dialing the Mac through FIPS Node…"
+        case .confirmNode: "Compare FIPS Node's npub to go on."
         case .asking(let k): "The Mac asked for its \(k)."
         case .connected(let s): "Connected, \(s)"
         case .failed(let t), .lost(let t): t.message

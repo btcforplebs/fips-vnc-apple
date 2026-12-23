@@ -8,6 +8,8 @@ struct MacsView: View {
     @Environment(\.scenePhase) private var scenePhase
     /// nil while asking.
     @State private var node: FipsNodeRoute.State?
+    /// The FIPS Node key the user compared.
+    @State private var pinned: String?
     @State private var licences = false
     @AppStorage(CopyPaste.settingKey) private var copyPaste = false
     @State private var editing: SavedMac?
@@ -48,6 +50,18 @@ struct MacsView: View {
                         Button("Check again") { Task { await checkFipsNode() } }
                             .foregroundStyle(Theme.cyan).macPlainButton()
                     }
+                    if let pinned {
+                        if let n = node?.npub, n != pinned {
+                            Text(NodeProof.changed.message).font(.footnote).foregroundStyle(Theme.amber).fixedSize(horizontal: false, vertical: true)
+                        }
+                        HStack {
+                            Quiet("The npub you compared: \(NodeCheck.short(pinned))")
+                            Spacer(minLength: 8)
+                            Button("Forget") { NodePin.forget(); readPin() }
+                                .font(.footnote.weight(.semibold)).foregroundStyle(Theme.cyan).macPlainButton().frame(minHeight: 32)
+                                .accessibilityLabel("Forget this FIPS Node's npub")
+                        }
+                    }
                 }
 
                 Panel("Set up a Mac") {
@@ -66,13 +80,18 @@ struct MacsView: View {
             .frame(maxWidth: 560).frame(maxWidth: .infinity)
         }
         .background(Theme.page.ignoresSafeArea())
-        .task { await checkFipsNode() }
+        .task { readPin(); await checkFipsNode() }
+        .onChange(of: connecting) { _, c in if c == nil { readPin() } }
         .onChange(of: scenePhase) { _, p in if p == .active { Task { await checkFipsNode() } } }
         .sheet(isPresented: $licences) { LicencesSheet() }
         .sheet(item: $editing) { mac in EditMacSheet(mac: mac).environmentObject(macs) }
         .sheet(item: $connecting) { mac in
             ConnectSheet(mac: mac).environmentObject(macs).environmentObject(session)
         }
+    }
+
+    private func readPin() {
+        if case .found(let n) = NodePin.read() { pinned = n } else { pinned = nil }
     }
 
     private var nodeOff: Bool { node == .off || node == .stopped }
@@ -202,7 +221,9 @@ struct ConnectSheet: View {
                 Toggle(isOn: $remember) { Text("Remember on this device").foregroundStyle(Theme.textPrimary) }.tint(Theme.cyan)
                 Quiet("Kept in this device's Keychain only. Without it, a reconnect asks you again.")
             }
-            if session.phase != .idle {
+            if case .confirmNode(let npub) = session.phase {
+                NodeCheck(npub: npub)
+            } else if session.phase != .idle {
                 HStack(spacing: 8) {
                     if session.isBusy { ProgressView().controlSize(.small) }
                     Text(session.phase.line).font(.footnote).foregroundStyle(isError ? Theme.amber : Theme.textSecondary)
@@ -227,7 +248,11 @@ struct ConnectSheet: View {
             }
         }
         .task { nodeNpub = await Task.detached { FipsNodeRoute.state().npub }.value }
-        .onDisappear { password = "" }
+        .onDisappear {
+            password = ""
+            // Nobody is left to compare the npub.
+            if case .confirmNode = session.phase { session.disconnect() }
+        }
         .onChange(of: session.framebuffer != nil) { _, connected in if connected { dismiss() } }
     }
 
