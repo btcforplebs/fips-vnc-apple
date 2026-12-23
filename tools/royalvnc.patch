@@ -115,6 +115,115 @@ index b7c27bb..2309afb 100644
      }
  }
  
+diff --git a/Sources/RoyalVNCKit/Protocol/SecurityTypes/AppleRemoteDesktop/ARDDiffieHellmanKeyAgreement.swift b/Sources/RoyalVNCKit/Protocol/SecurityTypes/AppleRemoteDesktop/ARDDiffieHellmanKeyAgreement.swift
+index 6b74a58..43cfa20 100644
+--- a/Sources/RoyalVNCKit/Protocol/SecurityTypes/AppleRemoteDesktop/ARDDiffieHellmanKeyAgreement.swift
++++ b/Sources/RoyalVNCKit/Protocol/SecurityTypes/AppleRemoteDesktop/ARDDiffieHellmanKeyAgreement.swift
+@@ -13,14 +13,16 @@ extension VNCProtocol.ARDAuthentication {
+ 		init?(prime: Data,
+ 			  generator: Data,
+ 			  peerKey: Data,
+-			  keyLength: Int) {
++			  keyLength: Int,
++			  fixedPrivateKey: Data? = nil) { // FIPS VNC: tests only
+ 			guard keyLength > 0 else {
+ 				return nil
+ 			}
+ 
+ 			guard let keyPair = Self.generateKeyPair(generator: generator,
+ 													 prime: prime,
+-													 keyLength: keyLength),
++													 keyLength: keyLength,
++													 fixedPrivateKey: fixedPrivateKey),
+ 				  !keyPair.privateKey.isEmpty,
+ 				  !keyPair.publicKey.isEmpty else {
+ 				return nil
+@@ -28,7 +30,8 @@ extension VNCProtocol.ARDAuthentication {
+ 
+ 			guard let secretKey = Self.computeSharedKey(prime: prime,
+ 														peerKey: peerKey,
+-														privateKey: keyPair.privateKey),
++														privateKey: keyPair.privateKey,
++														keyLength: keyLength),
+ 				  !secretKey.isEmpty else {
+ 				return nil
+ 			}
+@@ -48,8 +51,9 @@ private extension VNCProtocol.ARDAuthentication.DiffieHellmanKeyAgreement {
+ 
+ 	static func generateKeyPair(generator: Data,
+ 								prime: Data,
+-								keyLength: Int) -> KeyPair? {
+-		let bigPrivKey = BigNum()
++								keyLength: Int,
++								fixedPrivateKey: Data?) -> KeyPair? {
++		var bigPrivKey = BigNum()
+ 		let bigPubKey = BigNum()
+ 
+ 		guard let bigPrime = BigNum(data: prime),
+@@ -66,6 +70,11 @@ private extension VNCProtocol.ARDAuthentication.DiffieHellmanKeyAgreement {
+ 			}
+ 		} while bigPrivKey.isZero
+ 
++		if let fixedPrivateKey {
++			guard let fixed = BigNum(data: fixedPrivateKey) else { return nil }
++			bigPrivKey = fixed
++		}
++
+ 		let modSuccess = BigNum.modExp(y: bigPubKey,
+ 									   g: bigGenerator,
+ 									   x: bigPrivKey,
+@@ -75,14 +84,10 @@ private extension VNCProtocol.ARDAuthentication.DiffieHellmanKeyAgreement {
+ 			return nil
+ 		}
+ 
+-		// Check key lengths of generated private and public DH keys
+-		guard bigPrivKey.bytesCount == keyLength,
+-			  bigPubKey.bytesCount == keyLength else {
+-			return nil
+-		}
+-
+-		guard let privKey = bigPrivKey.bigEndianData(),
+-			  let pubKey = bigPubKey.bigEndianData() else {
++		// FIPS VNC: about 1 key in 256 starts with a zero byte, which
++		// bigEndianData() leaves out. Put it back instead of failing the login.
++		guard let privKey = bigPrivKey.bigEndianData().flatMap({ padded($0, to: keyLength) }),
++			  let pubKey = bigPubKey.bigEndianData().flatMap({ padded($0, to: keyLength) }) else {
+ 			return nil
+ 		}
+ 
+@@ -92,9 +97,17 @@ private extension VNCProtocol.ARDAuthentication.DiffieHellmanKeyAgreement {
+ 		return keyPair
+ 	}
+ 
++	/// `key` with leading zero bytes up to `length`, or nil when it's longer.
++	static func padded(_ key: Data, to length: Int) -> Data? {
++		guard key.count <= length else { return nil }
++
++		return Data(count: length - key.count) + key
++	}
++
+ 	static func computeSharedKey(prime: Data,
+ 								 peerKey: Data,
+-								 privateKey: Data) -> Data? {
++								 privateKey: Data,
++								 keyLength: Int) -> Data? {
+ 		guard let bigPrime = BigNum(data: prime),
+ 			  let bigPrivKey = BigNum(data: privateKey),
+ 			  let bigPeerKey = BigNum(data: peerKey) else {
+@@ -112,10 +125,11 @@ private extension VNCProtocol.ARDAuthentication.DiffieHellmanKeyAgreement {
+ 			return nil
+ 		}
+ 
+-		guard let sharedKey = bigSharedKey.bigEndianData() else {
++		// FIPS VNC: both sides hash the shared key at its full length.
++		guard !bigSharedKey.isZero, let sharedKey = bigSharedKey.bigEndianData() else {
+ 			return nil
+ 		}
+ 
+-		return sharedKey
++		return padded(sharedKey, to: keyLength)
+ 	}
+ }
 diff --git a/Sources/RoyalVNCKit/SDK/Connection/VNCConnection+API.swift b/Sources/RoyalVNCKit/SDK/Connection/VNCConnection+API.swift
 index c99c5a3..7869fcb 100644
 --- a/Sources/RoyalVNCKit/SDK/Connection/VNCConnection+API.swift

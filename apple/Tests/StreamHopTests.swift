@@ -79,7 +79,8 @@ final class StreamHopTests: XCTestCase {
         XCTAssertEqual(withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(c, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }, 0)
         let hi = Array("RFB 003.008\n".utf8); XCTAssertEqual(send(c, hi, hi.count, 0), hi.count)
         XCTAssertEqual(StreamHop.readLine(c), "RFB 003.008", "bytes cross the splice both ways")
-        XCTAssertFalse(connects(fwd.port), "one-shot: the port took its one connection and closed")
+        XCTAssertTrue(dropped(fwd.port), "one-shot: a second connection gets nothing")
+        XCTAssertEqual(rebind(fwd.port), "EADDRINUSE EADDRINUSE", "the port stays ours during the session")
         var tv = timeval(tv_sec: 2, tv_usec: 0)   // a broken cancel fails, never hangs
         setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         fwd.cancel()   // disconnect mid-splice: both sides end
@@ -93,6 +94,56 @@ final class StreamHopTests: XCTestCase {
         let c = socket(AF_INET, SOCK_STREAM, 0); defer { close(c) }
         var a = StreamHop.loopback(port)
         return withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(c, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } } == 0
+    }
+
+    /// Connects, and is closed without a byte.
+    func dropped(_ port: UInt16) -> Bool {
+        let c = socket(AF_INET, SOCK_STREAM, 0); defer { close(c) }
+        var tv = timeval(tv_sec: 2, tv_usec: 0)
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        var a = StreamHop.loopback(port), b: UInt8 = 0
+        let ok = withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(c, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } } == 0
+        let n = recv(c, &b, 1, 0)
+        return ok && (n == 0 || (n < 0 && errno == ECONNRESET))
+    }
+
+    /// Another process tries to take the port, with each reuse option.
+    func rebind(_ port: UInt16) -> String {
+        let p = Process(), out = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        p.arguments = ["-c", """
+        import errno, socket, sys
+        r = []
+        for o in (socket.SO_REUSEADDR, socket.SO_REUSEPORT):
+            s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, o, 1)
+            try: s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(); r.append("taken")
+            except OSError as e: r.append(errno.errorcode[e.errno])
+            s.close()
+        print(*r)
+        """, String(port)]
+        p.standardOutput = out
+        guard (try? p.run()) != nil else { return "no python" }
+        p.waitUntilExit()
+        return String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The Mac's side ended, but the session hasn't: the number is still ours,
+    /// and nothing may be sent through it. Free again after `cancel()`.
+    func testThePortIsHeldUntilTheSessionEnds() throws {
+        var sv: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &sv), 0)
+        let fwd = try StreamHop.forward(sv[0])
+        let c = socket(AF_INET, SOCK_STREAM, 0); defer { close(c) }
+        var a = StreamHop.loopback(fwd.port)
+        XCTAssertEqual(withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(c, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }, 0)
+        close(sv[1])
+        for _ in 0..<40 where fwd.isOpen { usleep(50_000) }
+        XCTAssertFalse(fwd.isOpen)
+        XCTAssertEqual(rebind(fwd.port), "EADDRINUSE EADDRINUSE")
+        XCTAssertTrue(dropped(fwd.port))
+        fwd.cancel()
+        XCTAssertTrue(waitDead(fwd))
+        XCTAssertFalse(connects(fwd.port))
     }
 
     func waitDead(_ f: StreamHop.Forward) -> Bool {

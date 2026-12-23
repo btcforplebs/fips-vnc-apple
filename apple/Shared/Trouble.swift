@@ -69,7 +69,10 @@ struct Trouble: LocalizedError, Equatable {
         switch a {
         case .noAuthenticationDataProvided:
             Trouble(message: "The Mac asked for a login. Enter your Mac user name and password.", step: .login)
-        case .securityHandshakingFailed, .ardAuthenticationFailed, .ultraVNCMSLogonIIAuthenticationFailed:
+        // RoyalVNCKit gave up before it sent anything: not the Mac's doing.
+        case .ardAuthenticationFailed, .ultraVNCMSLogonIIAuthenticationFailed:
+            Trouble(message: "FIPS VNC couldn't prepare the login, so nothing was sent. Try again.")
+        case .securityHandshakingFailed:
             Trouble(message: "The Mac refused that user name or password, or that account may not use Screen Sharing.", step: .login, loginRefused: true)
         default:
             Trouble(message: a.localizedDescription)

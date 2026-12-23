@@ -36,6 +36,9 @@ final class SessionTests: XCTestCase {
     var phases: [Session.Phase] = []
     var copyPaste = false
     var saved: String?
+    /// tools/test_bridge.py's node key (secret 1).
+    static let node = "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+    var pin = KeyStore.Lookup.found(SessionTests.node)
 
     override func tearDown() async throws {
         session?.disconnect()
@@ -55,6 +58,8 @@ final class SessionTests: XCTestCase {
         r.dialLimit = dialLimit
         r.probeLimit = probeLimit
         r.saved = { [unowned self] _ in MainActor.assumeIsolated { self.saved } }
+        r.nodePin = { [unowned self] in MainActor.assumeIsolated { self.pin } }
+        r.savePin = { [unowned self] n in MainActor.assumeIsolated { self.pin = .found(n); return true } }
         r.copyPaste = { [unowned self] in MainActor.assumeIsolated { self.copyPaste } }
         r.clipboard = clipboard
         session = Session(rig: r)
@@ -83,17 +88,22 @@ final class SessionTests: XCTestCase {
         try await until("connected") { self.session.isConnected }
     }
 
+    /// Streams FIPS Node was asked for: one per try.
+    var streams: Int { bridge.count(#"ask {"v":1,"op":"stream""#) }
+    var hellos: Int { bridge.count(#"ask {"v":2,"op":"hello""#) }
     var isLost: Bool { if case .lost = session.phase { true } else { false } }
     var isAskingAgain: Bool { if case .needsPassword = session.phase { true } else { false } }
 
     // MARK: The v1 stream route
 
-    func testAStreamCarriesThePictureAndOnlyV1IsAsked() async throws {
+    func testAStreamCarriesThePictureBetweenTwoHellos() async throws {
         try await rig()
         try await connect()
         try await until("a picture request") { self.screen.count("pixel format") == 1 }
         let asks = bridge.lines.filter { $0.hasPrefix("ask ") }
-        XCTAssertEqual(asks, [#"ask {"v":1,"op":"stream","npub":"\#(Self.npub)","port":5900,"app":"FIPS VNC"}"#])
+        XCTAssertEqual(asks.count, 3)
+        XCTAssertEqual(hellos, 2)
+        XCTAssertEqual([asks[1]], [#"ask {"v":1,"op":"stream","npub":"\#(Self.npub)","port":5900,"app":"FIPS VNC"}"#])
     }
 
     func testAWrongProofSendsNothing() async throws {
@@ -119,6 +129,144 @@ final class SessionTests: XCTestCase {
         try await until("failed") { self.session.phase == .failed(StreamHop.notOn) }
     }
 
+    // MARK: Is it FIPS Node?
+
+    var isConfirming: Bool { if case .confirmNode = session.phase { true } else { false } }
+
+    func connectAndFail(_ want: Trouble, password: String = "typed") async throws {
+        session.connect(name: "Test", npub: Self.npub, user: "me", password: password, route: .fipsNodeStream)
+        try await until("failed: \(want.message)") { self.session.phase == .failed(want) }
+        XCTAssertEqual(screen.count("login"), 0, "no login left")
+        XCTAssertNil(session.connection)
+    }
+
+    func testTheFirstTimeTheUserComparesTheNpub() async throws {
+        pin = .missing
+        try await rig(["--ask-password"], dialLimit: 2)
+        session.connect(name: "Test", npub: Self.npub, user: "me", password: "typed", route: .fipsNodeStream)
+        try await until("asked to compare") { self.session.phase == .confirmNode(Self.node) }
+        try await Task.sleep(for: .seconds(3))
+        XCTAssertTrue(isConfirming, "comparing has no time limit")
+        XCTAssertEqual(streams, 0, "nothing is opened before the user compared")
+        XCTAssertEqual(pin, .missing)
+        session.confirmNode(matches: true)
+        try await until("connected") { self.session.isConnected }
+        XCTAssertEqual(pin, .found(Self.node))
+        XCTAssertEqual(screen.count("login"), 1)
+    }
+
+    func testAnNpubThatDoesntMatchIsNotRemembered() async throws {
+        pin = .missing
+        try await rig(["--ask-password"])
+        session.connect(name: "Test", npub: Self.npub, user: "me", password: "typed", route: .fipsNodeStream)
+        try await until("asked to compare") { self.isConfirming }
+        session.confirmNode(matches: false)
+        XCTAssertEqual(session.phase, .failed(NodeProof.different))
+        XCTAssertEqual(pin, .missing)
+        XCTAssertEqual(streams, 0)
+    }
+
+    func testCancelWhileComparing() async throws {
+        pin = .missing
+        try await rig(["--ask-password"])
+        session.connect(name: "Test", npub: Self.npub, user: "me", password: "typed", route: .fipsNodeStream)
+        try await until("asked to compare") { self.isConfirming }
+        session.disconnect()
+        session.confirmNode(matches: true)
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(session.phase, .idle)
+        XCTAssertEqual(pin, .missing)
+        XCTAssertEqual(streams, 0)
+    }
+
+    func testAnotherKeyGetsNoStreamAndIsNeverAccepted() async throws {
+        try await rig(["--ask-password"])
+        try await command("key 2")
+        try await connectAndFail(NodeProof.changed)
+        XCTAssertEqual(streams, 0)
+        XCTAssertEqual(pin, .found(Self.node))
+        XCTAssertFalse(phases.contains { if case .confirmNode = $0 { true } else { false } })
+    }
+
+    func testAnUnreadablePinIsNotAFirstTime() async throws {
+        pin = .failed(errSecInteractionNotAllowed)
+        try await rig(["--ask-password"])
+        try await connectAndFail(NodeProof.unreadable)
+        XCTAssertEqual(streams, 0)
+    }
+
+    func testAForgedSignatureGetsNoStream() async throws {
+        try await rig(["--ask-password"])
+        try await command("badsig")
+        try await connectAndFail(NodeProof.unclear)
+        XCTAssertEqual(streams, 0)
+    }
+
+    func testAnOldFipsNodeIsNamed() async throws {
+        try await rig(["--ask-password"])
+        try await command("nohello")
+        try await connectAndFail(NodeProof.tooOld)
+        XCTAssertEqual(streams, 0)
+    }
+
+    /// Someone else answers once the stream is open: the login stays here.
+    func testAKeyThatChangesAfterTheStreamGetsNoLogin() async throws {
+        try await rig(["--ask-password"])
+        try await command("after key 2")
+        try await connectAndFail(NodeProof.changed)
+        XCTAssertEqual(streams, 1)
+    }
+
+    /// The same key in a new run: the stream may not be that node's.
+    func testARestartAfterTheStreamGetsNoLogin() async throws {
+        try await rig(["--ask-password"])
+        try await command("after restart")
+        try await connectAndFail(NodeProof.restarted)
+        XCTAssertEqual(streams, 1)
+    }
+
+    func testAScreenWithoutALoginIsCheckedToo() async throws {
+        try await rig()
+        try await command("after key 2")
+        try await connectAndFail(NodeProof.changed, password: "")
+        XCTAssertFalse(phases.contains { if case .connected = $0 { true } else { false } })
+    }
+
+    /// The last check comes back good, but for a connection the user cancelled,
+    /// with a new one up already.
+    func testCancelDuringTheLastCheckSendsNoLogin() async throws {
+        try await rig(["--ask-password"])
+        try await command("after late 1.5")
+        session.connect(name: "Test", npub: Self.npub, user: "me", password: "old", route: .fipsNodeStream)
+        try await until("the last check") { self.hellos == 2 }
+        session.disconnect()
+        XCTAssertEqual(session.phase, .idle)
+        try await connect(password: "new")
+        try await Task.sleep(for: .seconds(2))
+        XCTAssertTrue(session.isConnected)
+        XCTAssertEqual(screen.count("login"), 1, "only the new connection logged in")
+    }
+
+    func testAPasswordTypedAgainWaitsForTheCheckToo() async throws {
+        try await rig(["--ask-password"])
+        try await connect(password: "typed")
+        try await command("drop")
+        try await until("asked again") { self.isAskingAgain }
+        try await command("key 2")
+        session.submit(password: "typed")
+        try await until("lost") { self.session.phase == .lost(NodeProof.changed) }
+        XCTAssertEqual(screen.count("login"), 1)
+    }
+
+    /// The Mac app's route asks for the same proof before it looks anything up.
+    func testTheMacsOwnRouteChecksTheKeyToo() async throws {
+        try await rig()
+        try await command("key 2")
+        session.connect(name: "Test", npub: Self.npub, user: "", password: "", route: .fipsNode)
+        try await until("failed") { self.session.phase == .failed(NodeProof.changed) }
+        XCTAssertEqual(bridge.count("ask "), 1)
+    }
+
     // MARK: Reconnect
 
     func testADropComesBackOverANewStream() async throws {
@@ -128,7 +276,7 @@ final class SessionTests: XCTestCase {
         try await until("a second stream") { self.bridge.count("stream open") == 2 }
         try await until("connected again") { self.session.isConnected }
         XCTAssertTrue(phases.contains(.reconnecting(n: 1, of: 5)))
-        XCTAssertEqual(bridge.count("ask "), 2, "every try asks FIPS Node for a new, checked route")
+        XCTAssertEqual(streams, 2, "every try asks FIPS Node for a new, checked route")
     }
 
     func testTriesAreLimitedAndTheUserCanStartAgain() async throws {
@@ -137,7 +285,7 @@ final class SessionTests: XCTestCase {
         try await command("refuse not_connected")
         try await command("drop")
         try await until("lost") { self.isLost }
-        XCTAssertEqual(bridge.count("ask "), 1 + Reconnect.limit)
+        XCTAssertEqual(streams, 1 + Reconnect.limit)
         XCTAssertNotNil(session.framebuffer, "the last picture stays while the user decides")
         try await command("refuse ok")
         session.reconnect()
@@ -153,7 +301,7 @@ final class SessionTests: XCTestCase {
         try await Task.sleep(for: .seconds(2))
         XCTAssertEqual(session.phase, .closed)
         XCTAssertNil(session.framebuffer)
-        XCTAssertEqual(bridge.count("ask "), 1, "nothing dials after Cancel")
+        XCTAssertEqual(streams, 1, "nothing dials after Cancel")
     }
 
     func testCancelWinsWhileATryIsDialing() async throws {
@@ -162,7 +310,7 @@ final class SessionTests: XCTestCase {
         try await connect(password: "typed")
         try await command("mute")   // the try hangs on FIPS Node
         try await command("drop")
-        try await until("a try in flight") { self.bridge.count("ask ") == 2 }
+        try await until("a try in flight") { self.hellos == 3 }
         session.disconnect()
         try await command("unmute")
         try await Task.sleep(for: .seconds(4))
@@ -224,6 +372,13 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(screen.count("login"), 1)
     }
 
+    /// Tron L1: every key of this login starts with zero bytes.
+    func testAMacLoginWithShortKeysArrives() async throws {
+        try await rig(["--ask-mac-login"])
+        try await connect(password: "typed")
+        XCTAssertEqual(screen.lines.filter { $0.hasPrefix("login") }, ["login ['me', 'typed']"])
+    }
+
     // MARK: Phone lock and network changes
 
     func testADropInTheBackgroundWaitsForTheApp() async throws {
@@ -233,7 +388,7 @@ final class SessionTests: XCTestCase {
         try await command("drop")
         try await until("reconnecting") { self.session.phase == .reconnecting(n: 1, of: 5) }
         try await Task.sleep(for: .seconds(1))
-        XCTAssertEqual(bridge.count("ask "), 1, "no tries are spent while iOS has the app stopped")
+        XCTAssertEqual(streams, 1, "no tries are spent while iOS has the app stopped")
         session.setActive(true)
         try await until("connected again") { self.session.isConnected }
     }
@@ -255,7 +410,7 @@ final class SessionTests: XCTestCase {
         try await until("asked for a pixel") { self.screen.count("liveness") == 1 }
         try await Task.sleep(for: .seconds(2))
         XCTAssertTrue(session.isConnected)
-        XCTAssertEqual(bridge.count("ask "), 1)
+        XCTAssertEqual(streams, 1)
     }
 
     func testAMacThatNeverAnswersIsGivenUp() async throws {
@@ -282,9 +437,11 @@ final class SessionTests: XCTestCase {
 
     func testCopyPasteOnMovesTextBothWaysAndSendsOnlyWhenAsked() async throws {
         copyPaste = true
-        try await rig(["--copy", "café"])
+        // With a login, as a Mac has: text from a screen without one is
+        // dropped until FIPS Node proved itself.
+        try await rig(["--ask-password", "--copy", "café"])
         clipboard.text = "mine"
-        try await connect()
+        try await connect(password: "typed")
         try await until("the Mac's text") { self.clipboard.text == "café" }
         clipboard.text = "it’s"
         session.sendClipboard()

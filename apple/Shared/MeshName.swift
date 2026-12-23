@@ -35,6 +35,21 @@ enum MeshName {
         return out
     }
 
+    /// The npub of a 32-byte x-only key.
+    static func npub(key: Data) -> String {
+        let hrp = Array("npub".utf8)
+        var values: [UInt8] = [], acc = 0, bits = 0
+        for b in key {
+            acc = (acc << 8 | Int(b)) & 0xfff; bits += 8
+            while bits >= 5 { bits -= 5; values.append(UInt8(acc >> bits & 31)) }
+        }
+        if bits > 0 { values.append(UInt8(acc << (5 - bits) & 31)) }
+        let sum = polymod(hrp.map { $0 >> 5 } + [0] + hrp.map { $0 & 31 } + values + [UInt8](repeating: 0, count: 6)) ^ 1
+        values += (0..<6).map { UInt8(sum >> (5 * (5 - UInt32($0))) & 31) }
+        let charset = Array("qpzry9x8gf2tvdw0s3jn54khce6mua7l")
+        return "npub1" + String(values.map { charset[Int($0)] })
+    }
+
     /// The npub's mesh address: `fd` + the first 15 bytes of SHA-256 of its
     /// key (RFC 5952 text), or nil for a bad npub. Accepts `.fips` names.
     static func address(of npub: String) -> String? {

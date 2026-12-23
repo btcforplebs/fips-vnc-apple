@@ -8,6 +8,9 @@ packages:
   RoyalVNCKit:
     # Pinned and patched: run tools/fetch_royalvnc.sh first.
     path: Vendor/royalvnc
+  secp256k1:
+    # Pinned: run tools/fetch_secp256k1.sh first.
+    path: Vendor/secp256k1
 settings:
   base:
     SWIFT_VERSION: "5.0"
@@ -15,7 +18,7 @@ settings:
     CODE_SIGN_IDENTITY: "-"
     DEVELOPMENT_TEAM: 525WQ48Y72
     MARKETING_VERSION: "1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    CURRENT_PROJECT_VERSION: "2"
 targets:
   FipsVNC-iOS:
     type: application
@@ -26,6 +29,7 @@ targets:
         # A dynamic framework: without embedding, the app dies at launch
         # outside Xcode's build folder (dyld: RoyalVNCKit not loaded).
         embed: true
+      - package: secp256k1
       - sdk: Security.framework
     settings:
       base:
@@ -36,7 +40,7 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
         # The app's own cryptography only logs in to the Mac (Apple's Screen
-        # Sharing login). FIPS Node, a separate app, encrypts the connection.
+        # Sharing login) and checks FIPS Node's signature. FIPS Node, a separate app, encrypts the connection.
         INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
@@ -52,6 +56,7 @@ targets:
         # A dynamic framework: without embedding, the app dies at launch
         # outside Xcode's build folder (dyld: RoyalVNCKit not loaded).
         embed: true
+      - package: secp256k1
       - sdk: Security.framework
     settings:
       base:
@@ -73,10 +78,11 @@ targets:
     sources:
       - Tests
       - path: Shared
-        includes: [MeshName.swift, RouteGuard.swift, StreamHop.swift, DialGate.swift, FipsNodeRoute.swift, KeyStore.swift, Session.swift, Reconnect.swift, Trouble.swift, CopyPaste.swift]
+        includes: [MeshName.swift, RouteGuard.swift, StreamHop.swift, DialGate.swift, FipsNodeRoute.swift, KeyStore.swift, Session.swift, Reconnect.swift, Trouble.swift, CopyPaste.swift, NodeProof.swift]
     dependencies:
       - package: RoyalVNCKit
         embed: true
+      - package: secp256k1
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: media.loge.fipsvnc.tests
