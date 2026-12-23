@@ -372,6 +372,13 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(screen.count("login"), 1)
     }
 
+    /// Tron L1: every key of this login starts with zero bytes.
+    func testAMacLoginWithShortKeysArrives() async throws {
+        try await rig(["--ask-mac-login"])
+        try await connect(password: "typed")
+        XCTAssertEqual(screen.lines.filter { $0.hasPrefix("login") }, ["login ['me', 'typed']"])
+    }
+
     // MARK: Phone lock and network changes
 
     func testADropInTheBackgroundWaitsForTheApp() async throws {

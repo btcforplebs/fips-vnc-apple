@@ -76,7 +76,7 @@ changed.
   `tools/royalvnc.patch`.
 - `tools/fetch_secp256k1.sh`: bitcoin-core's libsecp256k1 (MIT) at a pinned
   revision, to check FIPS Node's signature.
-- `tools/test_screen.py`: a stand-in screen (RFB, any password). Never a real Mac.
+- `tools/test_screen.py`: a stand-in screen (RFB, any password or made-up Mac login). Never a real Mac.
 - `tools/test_bridge.py`: a stand-in for FIPS Node's bridge, on 127.0.0.1.
 
 Debug-only launch args: `-fipsvnc.seed "Name|npub"`, `-fipsvnc.autoconnect YES`,

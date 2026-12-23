@@ -8,7 +8,9 @@ the mesh. Never used against a real Mac; Logen's Mac asks for its login.
 
 --ask-password wants a VNC password (any is taken; its answer to one fixed
 challenge is logged, so tests can tell two passwords apart), --refuse-login
-turns every one down. --copy TEXT puts text on the viewer's clipboard after the
+turns every one down. --ask-mac-login wants a Mac login instead (Apple Remote
+Desktop, type 30) with a prime so short that every key starts with zero bytes,
+and logs what it decrypts: made-up logins only. --copy TEXT puts text on the viewer's clipboard after the
 first picture; text the viewer sends is logged.
 
 On a stock upstream FIPS node (fips0 TUN), serve the mesh the upstream way:
@@ -29,7 +31,7 @@ allowed npub's address (Tron S1 on e142d5b). So the connection's LOCAL
 address must be this node's own fd address (--own, an npub or fd address),
 which only fips0 holds; binding [::] without --own is refused.
 """
-import argparse, hashlib, ipaddress, socket, struct, sys, threading, time, unicodedata
+import argparse, hashlib, ipaddress, secrets, socket, struct, subprocess, sys, threading, time, unicodedata
 try:
     from PIL import Image, ImageDraw, ImageFont
 except ImportError:   # no Pillow: one flat colour, enough for the unit tests
@@ -77,6 +79,7 @@ ap.add_argument("--allow", action="append", default=[], metavar="NPUB_OR_FD")
 ap.add_argument("--own", metavar="NPUB_OR_FD", help="this node's npub or fd address; required with an allow list")
 ap.add_argument("--address-of", metavar="NPUB", help="print the npub's fd address and exit")
 ap.add_argument("--ask-password", action="store_true")
+ap.add_argument("--ask-mac-login", action="store_true")
 ap.add_argument("--refuse-login", action="store_true")
 ap.add_argument("--copy", metavar="TEXT")
 args = ap.parse_args()
@@ -178,6 +181,16 @@ class Client(threading.Thread):
                     why = b"no"
                     c.sendall(struct.pack(">II", 1, len(why)) + why)
                     return
+            elif args.ask_mac_login:
+                c.sendall(bytes([1, 30]))     # one type: Apple Remote Desktop
+                self.rx(1)
+                p, n = 2**64 - 59, 16
+                b = secrets.randbelow(p - 2) + 1
+                c.sendall(struct.pack(">HH", 2, n) + p.to_bytes(n, "big") + pow(2, b, p).to_bytes(n, "big"))
+                box, key = self.rx(128), int.from_bytes(self.rx(n), "big")
+                k = hashlib.md5(pow(key, b, p).to_bytes(n, "big")).hexdigest()
+                t = subprocess.run(["/usr/bin/openssl", "enc", "-d", "-aes-128-ecb", "-nopad", "-K", k], input=box, stdout=subprocess.PIPE).stdout
+                print("login", ascii([t[i:i + 64].split(b"\0")[0].decode("latin-1") for i in (0, 64)]), flush=True)
             else:
                 c.sendall(bytes([1, 1]))      # one type: None
                 self.rx(1)
